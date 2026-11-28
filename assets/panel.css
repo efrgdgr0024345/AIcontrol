@@ -851,7 +851,7 @@ body.research-map-open { overflow:hidden; }
  .mindmap .map-node-title { left:calc((100% - var(--map-mobile-title-width))/2); right:auto; width:var(--map-mobile-title-width); overflow-wrap:anywhere; }
  .mindmap .map-node[data-selected=true] .map-node-title {
   left:calc((100% - var(--map-mobile-title-width))/2 + var(--map-mobile-title-offset,0px));
-  display:-webkit-box; -webkit-line-clamp:3; max-height:82px; overflow:hidden;
+  display:-webkit-box; -webkit-line-clamp:3; max-height:70px; padding-block:0; overflow:hidden;
  }
  .mindmap .map-node[data-selected=true][data-title-above=true] .map-node-title { top:auto; bottom:calc(50% + 15px); }
 }

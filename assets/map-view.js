@@ -442,7 +442,7 @@
       if(compact){
         // The phone layout reserves only the title. Match its CSS line limits
         // and keep the focused title inside the canvas near a screen edge.
-        const half=mobileTitleWidth*factor/2,titleHeight=(focused?82:37)*factor;
+        const half=mobileTitleWidth*factor/2,titleHeight=(focused?70:37)*factor;
         const centre=focused?Math.max(half+margin,Math.min(w-half-margin,x)):x;
         const below=y+15*factor,above=y-15*factor;
         box={left:centre-half,right:centre+half,top:below,bottom:below+titleHeight};

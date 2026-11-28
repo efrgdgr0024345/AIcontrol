@@ -2159,7 +2159,7 @@ window.AIcontrolResearchVoice = (() => {
       if(compact){
         // The phone layout reserves only the title. Match its CSS line limits
         // and keep the focused title inside the canvas near a screen edge.
-        const half=mobileTitleWidth*factor/2,titleHeight=(focused?82:37)*factor;
+        const half=mobileTitleWidth*factor/2,titleHeight=(focused?70:37)*factor;
         const centre=focused?Math.max(half+margin,Math.min(w-half-margin,x)):x;
         const below=y+15*factor,above=y-15*factor;
         box={left:centre-half,right:centre+half,top:below,bottom:below+titleHeight};
@@ -4220,7 +4220,7 @@ body.research-map-open { overflow:hidden; }
  .mindmap .map-node-title { left:calc((100% - var(--map-mobile-title-width))/2); right:auto; width:var(--map-mobile-title-width); overflow-wrap:anywhere; }
  .mindmap .map-node[data-selected=true] .map-node-title {
   left:calc((100% - var(--map-mobile-title-width))/2 + var(--map-mobile-title-offset,0px));
-  display:-webkit-box; -webkit-line-clamp:3; max-height:82px; overflow:hidden;
+  display:-webkit-box; -webkit-line-clamp:3; max-height:70px; padding-block:0; overflow:hidden;
  }
  .mindmap .map-node[data-selected=true][data-title-above=true] .map-node-title { top:auto; bottom:calc(50% + 15px); }
 }
