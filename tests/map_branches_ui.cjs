@@ -154,6 +154,31 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   await page.setViewportSize({width:390,height:844});await audit();await list.locator(`[data-branch-id="${a}"]`).click();await audit();const mobile=await overlayLayout();
   if(!mobile.canvasVisible||!mobile.translucent||mobile.width!==mobile.windowWidth||mobile.readerHeight>mobile.height/2)
     throw Error('Mobile reader obscures too much of the canvas');
+  const labels=await page.evaluate(focus=>{
+    const map=document.querySelector('[data-mindmap]'),camera=map.camera;
+    const root=map.querySelector('[data-map-node=root]'),title=node=>node.querySelector('.map-node-title');
+    const focused=map.querySelector(`[data-map-node="${focus}"]`);
+    const original=camera.positions.get('root');
+    const {width,height}=camera.viewport;
+    const isVisible=node=>getComputedStyle(title(node)).visibility==='visible';
+    const placeRoot=(dx,dy)=>{
+      const marker=camera.screenToWorld({x:width/2+dx,y:height/2+dy});
+      camera.positions.set('root',{...original,x:marker.x-original.w/2,y:marker.y-original.h/2,z:marker.z});
+      camera.focus(focus,{animate:false});
+    };
+    // Put a real ancestor inside the focused title's space, then move it free.
+    placeRoot(10,10);
+    const collision={focusVisible:isVisible(focused),ancestorSuppressed:!isVisible(root),ancestorStillInScene:!root.hidden};
+    placeRoot(-5,-110);
+    const released=isVisible(root);
+    camera.panBy(14-width/2,0);
+    const nearEdge=title(focused).getBoundingClientRect();
+    const edgeFits=isVisible(focused)&&nearEdge.left>=0&&nearEdge.right<=width;
+    camera.positions.set('root',original);
+    camera.focus(focus,{animate:false});
+    return {...collision,released,edgeFits};
+  },a);
+  if(!Object.values(labels).every(Boolean))throw Error('Phone labels did not resolve a collision or fit the canvas '+JSON.stringify(labels));
   await page.screenshot({path:path.join(root,'test-artifacts','ui-branch-chat-mobile.png')});
   await page.getByLabel('Your question',{exact:true}).focus();await page.keyboard.press('Escape');if(!await page.locator('[data-map-inspector]').isHidden())throw Error('Escape did not return to branches');
   await page.getByRole('button',{name:'Project overview',exact:true}).click();
@@ -172,6 +197,6 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   if(!await page.getByRole('dialog',{name:'Full screen research map'}).isVisible()||await page.locator('#map-star-help').isVisible())
     throw Error('Escape closed the map instead of its guide');
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Branch view overflows mobile');if(errors.length)throw Error(errors.join('\n'));
-  console.log('PASS: visible pathway controls, smooth growth, stable positions and links, inline branch questions and semantic grouping; chat isolation, desktop/mobile axe and keyboard return (synthetic provider)');
+  console.log('PASS: visible pathway controls, smooth growth, stable positions and links, inline questions and phone label collisions; semantic grouping, chat isolation, desktop/mobile axe and keyboard return (synthetic provider)');
  }finally{if(browser)await browser.close();server.kill();await new Promise(r=>server.exitCode!==null?r():server.once('exit',r));fs.rmSync(tmp,{recursive:true,force:true});}
 })().catch(e=>{console.error(e.stack||e.message);process.exitCode=1;});

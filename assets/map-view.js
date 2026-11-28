@@ -7,6 +7,8 @@
   const map = root.querySelector('[data-mindmap]'), world = map.querySelector('[data-map-world]');
   const viewport = map.querySelector('[data-map-viewport]'), space = map.querySelector('[data-map-space]');
   const inspector = map.querySelector('[data-map-inspector-content]');
+  const mobileTitleWidth=192;
+  world.style.setProperty('--map-mobile-title-width',mobileTitleWidth+'px');
   const originLabel=value=>({model_latent:'Model idea',web_evidence:'Web evidence',user:'Your idea',synthesis:'Model assessment'}[value]||'Historical record');
   const provenanceLabel=value=>({provisional_model:'Provisional / unchecked',locked:'Locked for Evidence',grounded:'Grounded within source scope'}[value]||'Unchecked');
   const conceptTypes=['dream_claim','question','model_idea','association','counter','edge_case','reframing'];
@@ -417,6 +419,47 @@
     animation.finished.then(remove,remove);
   }
 
+  function layoutLabels(focus,projections,blocked,w,h){
+    const compact=sheetLayout.matches;
+    const allowed=[],hidden=new Set(),margin=8;
+    const overlaps=(a,b,gap=0)=>a.left<b.right+gap&&a.right+gap>b.left&&a.top<b.bottom+gap&&a.bottom+gap>b.top;
+    const fits=box=>box.left>=margin&&box.right<=w-margin&&box.top>=margin&&box.bottom<=h-margin&&
+      !blocked.some(panel=>overlaps(box,panel,4));
+    const candidates=visible.filter(node=>{
+      const light=presentation.get(node.id);
+      return light&&!light.distant&&projections.get(node.id)?.visible;
+    });
+    candidates.sort((a,b)=>{
+      const first=presentation.get(a.id),second=presentation.get(b.id);
+      return (b.id===focus)-(a.id===focus)||Number(second.working)-Number(first.working)||
+        Number(second.logic_line)-Number(first.logic_line)||second.size_factor-first.size_factor;
+    });
+
+    for(const node of candidates){
+      const {x,y}=projections.get(node.id),light=presentation.get(node.id),card=sceneCards.get(node.id);
+      const focused=node.id===focus,factor=Math.max(.28,light.size_factor,card?._size||0);
+      let box={left:x-115*factor,right:x+115*factor,top:y+14*factor,bottom:y+75*factor};
+      if(compact){
+        // The phone layout reserves only the title. Match its CSS line limits
+        // and keep the focused title inside the canvas near a screen edge.
+        const half=mobileTitleWidth*factor/2,titleHeight=(focused?82:37)*factor;
+        const centre=focused?Math.max(half+margin,Math.min(w-half-margin,x)):x;
+        const below=y+15*factor,above=y-15*factor;
+        box={left:centre-half,right:centre+half,top:below,bottom:below+titleHeight};
+        const flip=focused&&!fits(box);
+        if(flip)box={...box,top:above-titleHeight,bottom:above};
+        if(focused&&card){
+          card.style.setProperty('--map-mobile-title-offset',(centre-x)/factor+'px');
+          card.dataset.titleAbove=String(flip);
+        }
+        if(x<0||x>w||y<0||y>h||!fits(box)){hidden.add(node.id);continue;}
+      }else if(x < -230||x>w+230||y < -150||y>h+150)continue;
+      if(allowed.some(occupied=>overlaps(box,occupied,margin)))hidden.add(node.id);
+      else allowed.push(box);
+    }
+    return hidden;
+  }
+
   function renderCamera(state,extra={}){
     if(map.hidden||!visible.length||visible.some(node=>!positions.has(node.id)))return;
     const paintStarted=performance.now(),gap=paintStarted-lastCameraPaint;lastCameraPaint=paintStarted;if(state.transitioning&&gap>28&&gap<250)framePressure=Math.min(8,framePressure+1);else if(gap<23)framePressure=Math.max(0,framePressure-.25);
@@ -430,6 +473,10 @@
     paintedPositions=paintScene(paintStarted);
     const projections=new Map(visible.map(n=>[n.id,camera.worldToScreen(camera.centre(paintedPositions.get(n.id)))]));
     presentation=Engine.starPresentation(visible,paintedPositions,state,camera.viewport,{receded,dimLayers,handoffReceded,activityVerified,projections});
+    if(reviewing())for(const node of visible)if(node.type==='dream_claim'){
+      const light=presentation.get(node.id);
+      if(light){light.size_factor=1;light.brightness_factor=1;light.distant=false;}
+    }
     const depthOrder=new Map([...projections].filter(([,p])=>p.visible).sort((a,b)=>b[1].depth-a[1].depth).map(([id],i)=>[id,i+1]));
     // Perspective can place distant stars behind one another. Keep their light
     // visible, but offer only fully exposed hit targets; the full-size picker
@@ -437,13 +484,11 @@
     const hitBlocked=new Set(),hitBoxes=[];
     const hitOrder=visible.filter(n=>projections.get(n.id)?.visible).sort((a,b)=>(b.id===state.focusNodeId)-(a.id===state.focusNodeId)||projections.get(a.id).depth-projections.get(b.id).depth);
     for(const node of hitOrder){const point=projections.get(node.id),light=presentation.get(node.id),card=sceneCards.get(node.id);if(!light||!card)continue;const f=Math.max(.28,card._size||0,light.size_factor),box={left:point.x-105*f,right:point.x+105*f,top:point.y-63*f,bottom:point.y+63*f};if((sceneMotion.get(node.id)?.opacity??1)<.45||box.left<0||box.top<0||box.right>w||box.bottom>h||[...blocked,...hitBoxes].some(r=>box.left<r.right+2&&box.right+2>r.left&&box.top<r.bottom+2&&box.bottom+2>r.top))hitBlocked.add(node.id);else hitBoxes.push(box);}
-    const labelBoxes=[],labelHidden=new Set();
-    const labels=visible.filter(n=>{const light=presentation.get(n.id);return light&&!light.distant&&projections.get(n.id)?.visible;}).sort((a,b)=>(b.id===state.focusNodeId)-(a.id===state.focusNodeId)||(presentation.get(b.id).logic_line?1:0)-(presentation.get(a.id).logic_line?1:0)||presentation.get(b.id).size_factor-presentation.get(a.id).size_factor);
-    for(const node of labels){const projected=projections.get(node.id),light=presentation.get(node.id),x=projected.x,y=projected.y,f=light.size_factor,box={left:x-115*f,right:x+115*f,top:y+14*f,bottom:y+75*f};if(x < -230||x>w+230||y < -150||y>h+150)continue;if(labelBoxes.some(b=>box.left<b.right+4&&box.right+4>b.left&&box.top<b.bottom+4&&box.bottom+4>b.top))labelHidden.add(node.id);else labelBoxes.push(box);}
+    const labelHidden=layoutLabels(state.focusNodeId,projections,blocked,w,h);
     const cards=sceneCards;
     for(const node of visible){const card=cards.get(node.id),light=presentation.get(node.id),point=projections.get(node.id);if(!card||!light||!point)continue;const p=positions.get(node.id);card.dataset.worldZ=String(p.z||0);card.dataset.cameraDepth=String(point.depth);card.hidden=!point.visible;const hitButton=card.querySelector('.map-node-button');if(!point.visible){hitButton.disabled=true;continue;}
-      const sx=point.x,sy=point.y;card.style.transform=`translate(${sx-p.x-p.w/2}px, ${sy-p.y-p.h/2}px)`;const obscured=hitBlocked.has(node.id);if(obscured&&document.activeElement===hitButton)viewport.focus({preventScroll:true});hitButton.disabled=obscured;if(!light.logic_line&&!light.working&&(sx < -230||sx>w+230||sy < -150||sy>h+150))continue;if(reviewing()&&node.type==='dream_claim'){light.size_factor=1;light.brightness_factor=1;light.distant=false;}
-      card.dataset.selected=String(node.id===state.focusNodeId);card.querySelector('.map-node-button').setAttribute('aria-pressed',String(node.id===state.focusNodeId));if(card._size===undefined||Math.abs(card._size-light.size_factor)>.015){card._size=light.size_factor;card.style.setProperty('--star-size',Math.max(.28,light.size_factor));card.style.setProperty('--star-glyph-size',light.size_factor/Math.max(.28,light.size_factor));}if(card._light===undefined||Math.abs(card._light-light.brightness_factor)>.025){card._light=light.brightness_factor;card.style.setProperty('--star-light',light.brightness_factor);}if(card._colour!==light.colour){card._colour=light.colour;card.style.setProperty('--star-colour',light.colour);}card.dataset.starSize=light.size_factor.toFixed(4);card.dataset.starBrightness=light.brightness_factor.toFixed(4);card.dataset.logicLine=String(light.logic_line);card.dataset.distant=String(light.distant);card.dataset.labelSuppressed=String(labelHidden.has(node.id)&&!light.logic_line);card.style.zIndex=String((depthOrder.get(node.id)||1)+(node.id===state.focusNodeId?1000:0));
+      const sx=point.x,sy=point.y;card.style.transform=`translate(${sx-p.x-p.w/2}px, ${sy-p.y-p.h/2}px)`;const obscured=hitBlocked.has(node.id);if(obscured&&document.activeElement===hitButton)viewport.focus({preventScroll:true});hitButton.disabled=obscured;if(!light.logic_line&&!light.working&&(sx < -230||sx>w+230||sy < -150||sy>h+150))continue;
+      card.dataset.selected=String(node.id===state.focusNodeId);hitButton.setAttribute('aria-pressed',String(node.id===state.focusNodeId));if(card._size===undefined||Math.abs(card._size-light.size_factor)>.015){card._size=light.size_factor;card.style.setProperty('--star-size',Math.max(.28,light.size_factor));card.style.setProperty('--star-glyph-size',light.size_factor/Math.max(.28,light.size_factor));}if(card._light===undefined||Math.abs(card._light-light.brightness_factor)>.025){card._light=light.brightness_factor;card.style.setProperty('--star-light',light.brightness_factor);}if(card._colour!==light.colour){card._colour=light.colour;card.style.setProperty('--star-colour',light.colour);}card.dataset.starSize=light.size_factor.toFixed(4);card.dataset.starBrightness=light.brightness_factor.toFixed(4);card.dataset.logicLine=String(light.logic_line);card.dataset.distant=String(light.distant);card.dataset.labelSuppressed=String(labelHidden.has(node.id));card.style.zIndex=String((depthOrder.get(node.id)||1)+(node.id===state.focusNodeId?1000:0));
     }
     for(const connection of edges.values()){const {path,edge,gradient,startStop,endStop}=connection,a=presentation.get(edge.from),b=presentation.get(edge.to),pa=paintedPositions.get(edge.from),pb=paintedPositions.get(edge.to);if(!a||!b||!pa||!pb)continue;const segment=camera.projectSegment(camera.centre(pa),camera.centre(pb));if(!segment){path.style.display='none';continue;}path.setAttribute('d',`M${segment.from.x},${segment.from.y} L${segment.to.x},${segment.to.y}`);if(gradient){gradient.setAttribute('x1',segment.from.x);gradient.setAttribute('y1',segment.from.y);gradient.setAttribute('x2',segment.to.x);gradient.setAttribute('y2',segment.to.y);}const relatedLink=['knowledge_family','idea_match','semantic_similarity'].includes(edge.kind),active=a.logic_line&&b.logic_line,quiet=map.dataset.detailLevel==='compact'&&state.transitioning&&!(a.logic_line||b.logic_line||a.working||b.working);path.style.display=relatedLink&&(!showRelated||quiet||edge.kind==='semantic_similarity'&&!byMeaning())?'none':'';
       if(gradient){if(connection.startColour!==a.colour){connection.startColour=a.colour;startStop.setAttribute('stop-color',a.colour);}if(connection.endColour!==b.colour){connection.endColour=b.colour;endStop.setAttribute('stop-color',b.colour);}if(!connection.gradientSet){path.style.stroke=`url(#${gradient.id})`;connection.gradientSet=true;}}else{const colour=edge.kind==='semantic_similarity'?'#80cfff':b.colour;if(connection.colour!==colour){connection.colour=colour;path.style.stroke=colour;}}
@@ -534,6 +579,7 @@
       card.dataset.outlier=String(!!node.semantic_outlier&&byMeaning());card.dataset.locked=String(!!node.locked_at);card.dataset.layer=String(node.layer||0);card.dataset.origin=node.origin||'';card.dataset.type=node.type;card.dataset.working=String(!!node.working&&activityVerified);card.dataset.activity=node.activity||''; card.dataset.status=node.status; card.dataset.path=String(active.has(node.id));
       const priority=Number(node.path_weight||50);card.dataset.priority=priority>=75?'high':priority<40?'low':'normal';card.dataset.speculative=String(Number(node.speculative||0));
       const button=card.querySelector('button'); button.setAttribute('aria-pressed',String(node.id===selected));
+      button.title=node.title;
       button.querySelector('.map-node-type').textContent=(node.type==='dream_claim'?'concept':node.type==='root'?'project':node.type.replaceAll('_',' ')) + (node.semantic_outlier&&byMeaning()?' · Outlier':'') + (collapsed.has(node.id)?' · collapsed':'');
       if(!button.querySelector('[data-map-work-badge]')){const badge=el('span','','map-node-work-badge');badge.dataset.mapWorkBadge='1';const ring=el('span',undefined,'map-node-work-ring');ring.setAttribute('aria-hidden','true');button.append(badge,ring);}
       button.querySelector('.map-node-title').textContent=Engine.shortNote(node.title);button.dataset.baseLabel=`${node.title}. ${node.type.replaceAll('_',' ')}. ${node.status}. ${originLabel(node.origin)}. ${provenanceLabel(node.provenance_tag)}${node.semantic_outlier?' Outlier idea.':''}`;button.setAttribute('aria-label',button.dataset.baseLabel);

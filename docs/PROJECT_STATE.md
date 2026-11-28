@@ -1390,6 +1390,10 @@ On phones it sits at the bottom and the camera frames the selected idea above
 it. The panels scroll independently and use solid fills when the browser
 requests increased contrast.
 
+Phone map labels show a title where it fits. The focused title takes priority
+and can move above its star or away from a screen edge. A nearby title reappears
+when its star has room. The branch list and idea reader provide the full names.
+
 The map shows when a request is being sent and when the server confirms
 active work. Newly saved ideas and links unfold from their parent and ease
 into place. Existing stars keep their saved positions during normal growth.
@@ -1399,7 +1403,8 @@ The map respects the browser's reduced-motion preference.
 Browser fixtures cover the overview and map round trip, guide dismissal,
 keyboard focus, long titles at 320 to 1440 pixels, desktop and mobile
 accessibility, and growth over successive frames with stable existing stars
-and links. The fixtures use the synthetic provider.
+and links. Phone coverage checks collisions, restored labels and edge
+placement. The fixtures use the synthetic provider.
 
 
 ## Project Desk navigation and overview
