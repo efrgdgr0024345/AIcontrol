@@ -57,6 +57,11 @@ the owner views; they never create/delete projects, call an AI model, run SSH or
 execute arbitrary commands. More involved feature checks need their own explicit
 bounded test actions and truthful output records.
 
+If the installer verifies that the requested release matches both deployed
+components, the helper returns `files_already_current` and reports the actual
+installed SHA. The checked SHA may differ when both releases deploy identical
+files. An exact release already reported as installed returns `already_installed`.
+
 The helper emits redacted JSON for success, failure, blocked access and uncertainty.
 `upload` accepts that output or an `AIcontrol test import v1` packet. Compaction
 preserves every check's outcome, summary and SHA, trimming large output with

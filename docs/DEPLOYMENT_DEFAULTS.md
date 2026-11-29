@@ -209,6 +209,12 @@ never a new site authentication/deployment channel. Admin retains separate
 private release/test records with source-labelled observations and bounded output;
 client results do not become server attestation. See DELIVERY_AND_TEST_REPORTS.md.
 
+The manual release check verifies workspace files and the public loader before
+offering installation. A matching release displays **You’re up to date** and
+keeps the installed commit and last installation result. Installation checks both
+components under the deployment lock before downloading. A loader-only release
+still goes through the checked installation flow.
+
 Guided Systems defaults (2026-11-23): separate owner-chosen Systems passphrase,
 15-minute grants, five unlock admissions/ten minutes, Argon2id-wrapped master key
 and encrypted per-server SSH custody/records; public notes remain masked/readable.

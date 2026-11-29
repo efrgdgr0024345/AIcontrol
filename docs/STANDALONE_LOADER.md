@@ -14,6 +14,9 @@
 6. Open the panel. Later visits use the same PIN for both panel and updater.
    A PIN session lasts thirty minutes. Use **PIN session / Lock panel** to lock it.
 
+On an installed site, **Check GitHub** reports **You’re up to date** when both
+the workspace and public loader match the checked release.
+
 No Directory Privacy, hosting login, REMOTE_USER, manually generated hash or key
 copy is needed. If you previously enabled Directory Privacy for this test folder,
 disable it to remove the separate browser hosting-login prompt. Existing private

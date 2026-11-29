@@ -809,6 +809,14 @@ This was cloud PHP/Chromium validation, not a test on the owner’s cPanel accou
 Check the current Actions result and test the current change before making new
 readiness claims. Actual hosting access and live provider use remain separate.
 
+The manual installer now checks verified workspace and loader hashes before
+offering an install and again under the deployment lock before downloading.
+Matching files produce **You’re up to date** and preserve the installed SHA and
+prior installation history. Loader-only releases still install. The standalone
+HTTP test uses fixture GitHub responses to cover the same commit, identical files
+at a different commit, loader-only activation and a stale review. The browser
+test covers the up-to-date result without installation progress.
+
 ## Next useful work
 
 Get the automatic-configuration loader installed on the user's host, then verify

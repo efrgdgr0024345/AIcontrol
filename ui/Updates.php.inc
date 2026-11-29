@@ -80,6 +80,44 @@ final class AIcontrolUpdates
             'loader_update' => $latestLoaderHash !== null && !hash_equals($runningLoaderHash, $latestLoaderHash)];
     }
 
+    // The caller holds the deployment lock while comparing the checked
+    // manifest with the files that are actually installed.
+    public static function review(string $home, string $loader, array $release): array
+    {
+        $installed = is_file($home . '/current.json') ? AIcontrolInstaller::readJson($home . '/current.json') : null;
+        $files = $installed === null ? [] : AIcontrolInstaller::verify(
+            $home . '/releases/' . AIcontrolInstaller::sha($installed['sha']),
+            $installed['manifest_hash']
+        );
+        $runningHash = hash_file('sha256', $loader);
+        if ($runningHash === false) { throw new RuntimeException('The current loader could not be verified.'); }
+        $baseline = self::baseline($home, $loader);
+        $checkedHash = $release['bootstrap_hash'] ?? null;
+        $integrityChanged = !hash_equals($baseline['loader_sha256'], $runningHash);
+        if ($integrityChanged && $checkedHash !== $runningHash) {
+            throw new RuntimeException('The current loader differs from its saved hash and the checked GitHub release. No code was replaced.');
+        }
+        $components = self::components($files, $release['files'], $runningHash, $checkedHash);
+        $needsInstall = $installed === null || $components['app_update'] || $components['loader_update'];
+        if (!$needsInstall && $integrityChanged) {
+            // A manually uploaded copy matches the checked bootstrap exactly.
+            self::recordManualLoader($home, $loader, $runningHash, $release['sha']);
+            $integrityChanged = false;
+        }
+        return $components + ['installed' => $installed, 'files' => $files, 'running_loader_hash' => $runningHash,
+            'integrity_changed' => $integrityChanged, 'needs_install' => $needsInstall];
+    }
+
+    public static function checkedStatus(array $installed, array $release, array $components, string $runningHash, bool $integrityChanged): array
+    {
+        return ['state' => $components['app_update'] || $components['loader_update'] ? 'update_available' : 'up_to_date',
+            'installed_sha' => $installed['sha'], 'latest_sha' => $release['sha'], 'app_update' => $components['app_update'],
+            'loader_update' => $components['loader_update'], 'integrity_changed' => $integrityChanged,
+            'running_loader_hash' => $runningHash, 'expected_loader_hash' => $release['bootstrap_hash'],
+            'release_title' => $release['title'], 'correlation_id' => AIcontrolInstaller::$operation['correlation_id'],
+            'checked_at' => $release['checked_at'], 'expires_at' => $release['checked_at'] + 900];
+    }
+
     public static function availability(string $home, string $loader, bool $refresh = false): array
     {
         $current = AIcontrolInstaller::readJson($home . '/current.json');
@@ -104,13 +142,8 @@ final class AIcontrolUpdates
                 $release = AIcontrolInstaller::check(AICONTROL_RELEASE_REF);
                 $currentFiles = AIcontrolInstaller::manifest(file_get_contents($home . '/releases/' . AIcontrolInstaller::sha($current['sha']) . '/release-manifest.json'));
                 $components = self::components($currentFiles, $release['files'], $actualHash, $release['bootstrap_hash']);
-                $loaderUpdate = $components['loader_update']; $appUpdate = $components['app_update'];
                 $integrityChanged = !hash_equals($baseline['loader_sha256'], $actualHash);
-                $status = ['state' => $appUpdate || $loaderUpdate ? 'update_available' : 'up_to_date',
-                    'installed_sha' => $current['sha'], 'latest_sha' => $release['sha'], 'app_update' => $appUpdate,
-                    'loader_update' => $loaderUpdate, 'integrity_changed' => $integrityChanged,
-                    'running_loader_hash' => $actualHash, 'expected_loader_hash' => $release['bootstrap_hash'],
-                    'release_title' => $release['title'], 'correlation_id' => AIcontrolInstaller::$operation['correlation_id'], 'checked_at' => time(), 'expires_at' => time() + 900];
+                $status = self::checkedStatus($current, $release, $components, $actualHash, $integrityChanged);
             } catch (Throwable $failure) {
                 $waiting = str_contains($failure->getMessage(), 'required GitHub Actions check') || str_contains($failure->getMessage(), 'Required check planning-panel');
                 $status = ['state' => $waiting ? 'checks_pending' : 'check_failed', 'installed_sha' => $current['sha'], 'running_loader_hash' => $actualHash,
@@ -145,6 +178,12 @@ final class AIcontrolUpdates
         }
     }
 
+    private static function recordManualLoader(string $home, string $loader, string $hash, string $sourceSha): void
+    {
+        self::save($home, 'bootstrap-state.json', ['event' => 'bootstrap.manual_verified', 'loader_sha256' => $hash,
+            'loader_path_sha256' => hash('sha256', $loader), 'source_commit' => $sourceSha]);
+    }
+
     public static function prepareBootstrap(string $home, string $loader, string $staged, string $expected, string $sourceSha): array
     {
         $baseline = self::baseline($home, $loader);
@@ -153,7 +192,7 @@ final class AIcontrolUpdates
             if (!hash_equals($expected, $actualHash)) {
                 throw new RuntimeException('The current loader differs from its saved hash. It was preserved; verify the uploaded file before updating.');
             }
-            self::save($home, 'bootstrap-state.json', ['event' => 'bootstrap.manual_verified', 'loader_sha256' => $actualHash, 'loader_path_sha256' => hash('sha256', $loader), 'source_commit' => $sourceSha]);
+            self::recordManualLoader($home, $loader, $actualHash, $sourceSha);
         }
         if (is_link($staged) || !is_file($staged) || !hash_equals($expected, hash_file('sha256', $staged))) {
             throw new RuntimeException('The staged loader does not match the checked release hash.');

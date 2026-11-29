@@ -1,8 +1,11 @@
 """One public file, private release, and real HTTP routing in a subdirectory.
 
-Network archive/check integration is separately validated against GitHub.
+Installer update decisions use fixture responses for the GitHub transport.
 """
 
+import base64
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +21,7 @@ import urllib.parse
 import urllib.request
 import http.cookiejar
 import re
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PHP = os.environ.get("PHP_BINARY", "php")
@@ -35,7 +39,16 @@ class StandaloneSmokeTest(unittest.TestCase):
             public = temporary / "public"
             control = public / "control"
             control.mkdir(parents=True)
-            shutil.copy(ROOT / "loader.php", control / "loader.php")
+            fixture = temporary / "github.json"
+            loader_path = control / "loader.php"
+            loader = (ROOT / "loader.php").read_text()
+            transport = "    public static function request(string $url): string\n    {\n"
+            stub = """        $responses = json_decode(file_get_contents(getenv('AICONTROL_GITHUB_FIXTURE')), true, 32, JSON_THROW_ON_ERROR);
+        if (!isset($responses[$url])) { throw new RuntimeException('Unexpected GitHub request in the installer fixture.'); }
+        return base64_decode($responses[$url], true);
+"""
+            self.assertEqual(loader.count(transport), 1)
+            loader_path.write_text(loader.replace(transport, transport + stub))
             sessions = temporary / "sessions"
             sessions.mkdir(mode=0o700)
             home = temporary / "private"
@@ -46,31 +59,53 @@ class StandaloneSmokeTest(unittest.TestCase):
             release = releases / sha
             release.mkdir(mode=0o700)
             manifest = json.loads((ROOT / "release-manifest.json").read_text())
-            for name in [*manifest["files"], "release-manifest.json"]:
+            for name in manifest["files"]:
                 destination = release / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(ROOT / name, destination)
-            shutil.copy(ROOT / "loader.php", release / ".bootstrap-loader.php")
+            shutil.copy(loader_path, release / ".bootstrap-loader.php")
+            manifest["bootstrap"]["sha256"] = hashlib.sha256(loader_path.read_bytes()).hexdigest()
+            manifest_bytes = json.dumps(manifest).encode()
+            (release / "release-manifest.json").write_bytes(manifest_bytes)
             password = secrets.token_urlsafe(32)
             subprocess.run([PHP, "bin/setup.php", "--access-mode=testing", f"--private-dir={home / 'runtime'}", f"--public-root={public}"], cwd=ROOT, input=password, text=True, check=True, capture_output=True)
             def private_json(path, value, prefix=""):
                 path.write_text(prefix + json.dumps(value))
                 path.chmod(0o600)
 
-            import hashlib
-            state = {"sha": sha, "manifest_hash": hashlib.sha256((ROOT / "release-manifest.json").read_bytes()).hexdigest()}
+            state = {"sha": sha, "manifest_hash": hashlib.sha256(manifest_bytes).hexdigest()}
             private_json(home / "current.json", state)
+
+            def serve_release(commit, candidate_manifest, archive=None):
+                base = "https://api.github.com/repos/efrgdgr0024345/AIcontrol"
+                entries = {
+                    "/commits/main": {"sha": commit, "commit": {"message": "Standalone release fixture"}},
+                    f"/commits/{commit}/check-runs?per_page=100": {"check_runs": [
+                        {"name": "planning-panel", "head_sha": commit, "status": "completed",
+                         "conclusion": "success", "app": {"slug": "github-actions"}}
+                    ]},
+                    f"/contents/release-manifest.json?ref={commit}": {"content": base64.b64encode(candidate_manifest).decode()},
+                }
+                responses = {base + path: base64.b64encode(json.dumps(body).encode()).decode() for path, body in entries.items()}
+                if archive is not None:
+                    responses[base + "/zipball/" + commit] = base64.b64encode(archive).decode()
+                fixture.write_text(json.dumps(responses))
+
+            serve_release(sha, manifest_bytes)
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
-            environment = dict(os.environ, AICONTROL_LOCAL_DEV="1")
+            environment = dict(os.environ, AICONTROL_LOCAL_DEV="1", AICONTROL_GITHUB_FIXTURE=str(fixture))
             server = subprocess.Popen([PHP, "-d", f"session.save_path={sessions}", "-S", f"127.0.0.1:{port}", "-t", str(public)], cwd=ROOT, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            cookies = http.cookiejar.CookieJar()
-            client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies), NoRedirect())
-            def request(query="", fields=None):
+            def new_session():
+                return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
+
+            first_session = new_session()
+
+            def request(query="", fields=None, client=None):
                 data = None if fields is None else urllib.parse.urlencode(fields).encode()
                 try:
-                    result = client.open(f"http://127.0.0.1:{port}/control/loader.php{query}", data=data, timeout=5)
+                    result = (client or first_session).open(f"http://127.0.0.1:{port}/control/loader.php{query}", data=data, timeout=5)
                 except urllib.error.HTTPError as error:
                     result = error
                 with result:
@@ -128,7 +163,6 @@ class StandaloneSmokeTest(unittest.TestCase):
                 private_json(home / "current.json", {"sha": "b" * 40, "manifest_hash": "c" * 64})
                 self.assertEqual(request()[0], 200)
                 self.assertEqual(json.loads((home / "journal.json").read_text())["phase"], "recovered")
-                import base64
                 recovered = []
                 for receipt_file in (home / "receipts").glob("*.json"):
                     receipt = json.loads(receipt_file.read_text())
@@ -147,6 +181,75 @@ class StandaloneSmokeTest(unittest.TestCase):
                 self.assertEqual(identity["algorithm"], "Ed25519")
                 self.assertNotIn("private_key", identity)
                 self.assertEqual(json.loads(request("?identity=1")[2]), identity)
+
+                installer = "?installer=1"
+                csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', request(installer)[2]).group(1)
+                check = {"action": "check", "csrf": csrf}
+                current_path = home / "current.json"
+                installed = current_path.read_bytes()
+                for checked in (sha, "b" * 40):
+                    serve_release(checked, manifest_bytes)
+                    status, _, page = request(installer, check)
+                    self.assertEqual(status, 200)
+                    self.assertIn(f'data-update-current="{checked}"', page)
+                    self.assertIn("You’re up to date.", page)
+                    self.assertNotIn('<form method="post" data-update-install', page)
+                    self.assertEqual(current_path.read_bytes(), installed)
+                    self.assertFalse((home / "last-update.json").exists())
+                    api_status = json.loads(request("?update_api=status")[2])
+                    self.assertEqual((api_status["state"], api_status["installed_sha"], api_status["latest_sha"]), ("up_to_date", sha, checked))
+
+                # The workspace files are identical, but the public loader has a new hash.
+                new_sha = "d" * 40
+                new_loader = loader_path.read_bytes() + b"\n// Loader-only update fixture.\n"
+                new_manifest = json.dumps(manifest | {"bootstrap": {"path": "loader.php", "sha256": hashlib.sha256(new_loader).hexdigest()}}).encode()
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+                    prefix = f"AIcontrol-{new_sha}/"
+                    zipped.writestr(prefix + "release-manifest.json", new_manifest)
+                    zipped.writestr(prefix + "loader.php", new_loader)
+                    for name in manifest["files"]:
+                        zipped.write(release / name, prefix + name)
+                serve_release(new_sha, new_manifest, archive.getvalue())
+                status, _, page = request(installer, check)
+                self.assertEqual(status, 200)
+                self.assertIn("A loader update is available. The workspace files already match.", page)
+                self.assertIn('<form method="post" data-update-install', page)
+
+                # A separate owner session applies the loader update before this review tab submits.
+                second_session = new_session()
+                login = request(client=second_session)[2]
+                pin_csrf = re.search(r'name="pin_csrf" value="([a-f0-9]+)"', login).group(1)
+                self.assertEqual(request(fields={"pin_action": "login", "pin": "123456", "pin_csrf": pin_csrf}, client=second_session)[0], 303)
+                second_csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', request(installer, client=second_session)[2]).group(1)
+                self.assertEqual(request(installer, {"action": "check", "csrf": second_csrf}, second_session)[0], 200)
+                status, _, stream = request(installer + "&stream=1", {"action": "install", "sha": new_sha, "csrf": second_csrf}, second_session)
+                self.assertEqual(status, 200)
+                events = [json.loads(line) for line in stream.splitlines()]
+                self.assertEqual([event["step"] for event in events[:-1]], list(range(1, 10)))
+                self.assertEqual(events[-1]["event"], "complete")
+                self.assertTrue(events[-1]["summary"]["loader_updated"])
+                self.assertEqual(events[-1]["summary"]["changes"], {"added": [], "changed": [], "removed": []})
+                self.assertEqual(loader_path.read_bytes(), new_loader)
+                last_update = home / "last-update.json"
+                installed = current_path.read_bytes()
+                self.assertEqual(json.loads(installed)["sha"], new_sha)
+                history = last_update.read_bytes()
+                receipts = set((home / "receipts").iterdir())
+
+                serve_release(new_sha, new_manifest)  # This stale submission must never download an archive.
+                status, headers, stream = request(installer + "&stream=1", {"action": "install", "sha": new_sha, "csrf": csrf})
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get_content_type(), "application/x-ndjson")
+                events = [json.loads(line) for line in stream.splitlines()]
+                self.assertEqual([event["step"] for event in events[:-1]], [1, 2])
+                self.assertEqual(events[-1]["event"], "up_to_date")
+                self.assertIsNone(events[-1]["summary"])
+                self.assertEqual(current_path.read_bytes(), installed)
+                self.assertEqual(last_update.read_bytes(), history)
+                self.assertEqual(set((home / "receipts").iterdir()), receipts)
+                self.assertEqual(request(installer, {"action": "install", "sha": new_sha, "csrf": csrf})[0], 503)
+
                 key_path = home / "signing/identity.json"
                 secret = json.loads(key_path.read_text())["private_key"]
                 self.assertTrue(secret not in public_identity, "private key leaked")

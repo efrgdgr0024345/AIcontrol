@@ -71,6 +71,9 @@ def website(**settings):
             install = '<form method="post"><input name="action" value="install"><input name="csrf" value="' + CSRF + '"><input name="sha" value="' + state["selected"] + '"><button' + (' disabled' if state.get("checks_pending") else '') + '>Install this checked commit</button></form>' if selected else ""
             return '<form method="post"><input name="action" value="check"><input name="csrf" value="' + CSRF + '"></form>' + install
 
+        def current_release(self):
+            return '<div data-update-current="' + state["selected"] + '">You are up to date.</div>'
+
         def admin_page(self):
             technical = html.escape(json.dumps({"installed_release": state["installed"]}))
             return '<div class="app-layout"><form method="post"><input name="action" value="vault_save"><input name="csrf" value="' + CSRF + '"></form><textarea id="admin-technical-report">' + technical + '</textarea></div>'
@@ -107,11 +110,15 @@ def website(**settings):
             if not self.authorized() or fields.get("csrf") != CSRF:
                 return self.send("Rejected", status=403)
             if fields.get("action") == "check":
+                if state.get("current_on_check"):
+                    return self.send(self.current_release())
                 return self.send(self.installer_page(True))
             if fields.get("action") == "install":
                 state["install_attempts"] += 1
                 if fields.get("sha") != state["selected"]:
                     return self.send("Wrong commit", status=422)
+                if state.get("current_on_install"):
+                    return self.send(self.current_release())
                 if not state.get("no_activation"):
                     state["installed"] = state["selected"]
                 if state.get("disconnect_install"):
@@ -227,6 +234,23 @@ class SiteDelivery(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(report["install_outcome"], "already_installed")
             self.assertEqual([r[2] for r in state["requests"] if r[0] == "POST"], ["login"])
+
+    def test_matching_files_report_the_actual_installed_commit(self):
+        for step in ("check", "install"):
+            with self.subTest(step=step), website(**{"current_on_" + step: True}) as (url, state):
+                code, report = self.cli(url, "install", "--sha", NEW)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["expected_release_sha"], NEW)
+                self.assertEqual(report["installed_sha"], OLD)
+                self.assertEqual(report["install_outcome"], "files_already_current")
+                self.assertEqual(state["install_attempts"], int(step == "install"))
+
+    def test_matching_files_for_a_different_checked_commit_block_install(self):
+        with website(current_on_check=True, selected="c" * 40) as (url, state):
+            code, report = self.cli(url, "install", "--sha", NEW)
+            self.assertEqual(code, 2)
+            self.assertEqual(report["error"], "checked_release_sha_mismatch")
+            self.assertEqual(state["install_attempts"], 0)
 
     def test_lost_install_response_reconciles_without_retry(self):
         with website(disconnect_install=True) as (url, state):

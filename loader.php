@@ -705,7 +705,7 @@ final class AIcontrolUi
     dialog.id = 'update-progress-dialog';
     dialog.className = 'update-dialog';
     dialog.setAttribute('aria-labelledby', 'update-progress-title');
-    dialog.innerHTML = '<div class="update-dialog-body"><div class="eyebrow">VERIFIED SERVER UPDATE</div><h2 id="update-progress-title">Preparing your update</h2><p data-progress-detail aria-live="polite">Confirming the checked selection.</p><progress class="update-progress" max="9" value="0" aria-label="Completed update stages"></progress><p class="muted" data-progress-count>0 of 9 stages complete</p><ol class="update-stage-list" data-progress-stages></ol><div class="update-result" data-progress-result hidden></div><div class="update-dialog-actions" data-progress-actions hidden></div></div>';
+    dialog.innerHTML = '<div class="update-dialog-body"><div class="eyebrow">VERIFIED SERVER UPDATE</div><h2 id="update-progress-title">Preparing your update</h2><p data-progress-detail aria-live="polite">Confirming the checked selection.</p><div data-progress-checklist><progress class="update-progress" max="9" value="0" aria-label="Completed update stages"></progress><p class="muted" data-progress-count>0 of 9 stages complete</p><ol class="update-stage-list" data-progress-stages></ol></div><div class="update-result" data-progress-result hidden></div><div class="update-dialog-actions" data-progress-actions hidden></div></div>';
     dialog.addEventListener('cancel', event => { if (installing) event.preventDefault(); });
     document.body.append(dialog);
     return dialog;
@@ -722,13 +722,14 @@ final class AIcontrolUi
     const dialog = progressDialog();
     const title = dialog.querySelector('#update-progress-title');
     const detail = dialog.querySelector('[data-progress-detail]');
+    const checklist = dialog.querySelector('[data-progress-checklist]');
     const bar = dialog.querySelector('progress');
     const count = dialog.querySelector('[data-progress-count]');
     const list = dialog.querySelector('[data-progress-stages]');
     const result = dialog.querySelector('[data-progress-result]');
     const actions = dialog.querySelector('[data-progress-actions]');
     list.replaceChildren(); result.replaceChildren(); actions.replaceChildren();
-    result.hidden = true; actions.hidden = true; bar.value = 0;
+    checklist.hidden = false; result.hidden = true; actions.hidden = true; bar.value = 0;
     title.textContent = 'Preparing your update'; detail.textContent = 'Confirming the checked selection.'; count.textContent = '0 of 9 stages complete';
     dialog.dataset.state = 'working';
     if (!dialog.open) dialog.showModal();
@@ -745,24 +746,33 @@ final class AIcontrolUi
         let item = list.querySelector('[data-step="' + Number(update.step) + '"]');
         if (!item) { item = document.createElement('li'); item.dataset.step = String(update.step); list.append(item); }
         item.textContent = update.label; item.dataset.state = 'working';
-      } else if (update.event === 'complete' || update.event === 'error') {
+      } else if (['complete', 'up_to_date', 'error'].includes(update.event)) {
         finished = true;
         const success = update.event === 'complete';
-        dialog.dataset.state = success ? 'complete' : 'error';
-        title.textContent = success ? 'Update installed' : 'Update stopped';
+        const current = update.event === 'up_to_date';
+        dialog.dataset.state = update.event;
+        title.textContent = {complete: 'Update installed', up_to_date: 'You’re up to date', error: 'Update stopped'}[update.event];
         detail.textContent = update.message;
+        checklist.hidden = current;
         if (success) { bar.value = 9; count.textContent = '9 of 9 stages complete'; for (const item of list.children) item.dataset.state = 'complete'; }
-        result.hidden = false;
         if (update.summary) {
           const summary = document.createElement('ul');
           const changes = update.summary.changes || {};
+          const added = changes.added?.length || 0;
+          const changed = changes.changed?.length || 0;
+          const removed = changes.removed?.length || 0;
+          const workspace = added || changed || removed
+            ? added + ' files added · ' + changed + ' changed · ' + removed + ' removed'
+            : 'Workspace files already matched the checked release.';
           for (const text of [update.summary.loader_updated ? 'Loader updated and its saved hash verified.' : 'Loader already matched the checked hash.',
-            (changes.added?.length || 0) + ' files added · ' + (changes.changed?.length || 0) + ' changed · ' + (changes.removed?.length || 0) + ' removed',
+            workspace,
             'PIN, signing keys and project data retained.']) { const line = document.createElement('li'); line.textContent = text; summary.append(line); }
           result.append(summary);
+          result.hidden = false;
         }
         actions.hidden = false;
-        const destinations = success ? [['Open panel', ''], ['Update details', '?installer=1']] : [['Return to updates', '?installer=1']];
+        const destinations = success || current ? [['Open panel', '']] : [];
+        if (!current) destinations.push([success ? 'Update details' : 'Return to updates', '?installer=1']);
         for (const [text, query] of destinations) {
           const link = document.createElement('a'); link.className = 'btn ' + (actions.childElementCount ? 'btn-outline-secondary' : 'btn-primary'); link.href = destination.pathname + query; link.textContent = text; actions.append(link);
         }
@@ -5192,6 +5202,44 @@ final class AIcontrolUpdates
             'loader_update' => $latestLoaderHash !== null && !hash_equals($runningLoaderHash, $latestLoaderHash)];
     }
 
+    // The caller holds the deployment lock while comparing the checked
+    // manifest with the files that are actually installed.
+    public static function review(string $home, string $loader, array $release): array
+    {
+        $installed = is_file($home . '/current.json') ? AIcontrolInstaller::readJson($home . '/current.json') : null;
+        $files = $installed === null ? [] : AIcontrolInstaller::verify(
+            $home . '/releases/' . AIcontrolInstaller::sha($installed['sha']),
+            $installed['manifest_hash']
+        );
+        $runningHash = hash_file('sha256', $loader);
+        if ($runningHash === false) { throw new RuntimeException('The current loader could not be verified.'); }
+        $baseline = self::baseline($home, $loader);
+        $checkedHash = $release['bootstrap_hash'] ?? null;
+        $integrityChanged = !hash_equals($baseline['loader_sha256'], $runningHash);
+        if ($integrityChanged && $checkedHash !== $runningHash) {
+            throw new RuntimeException('The current loader differs from its saved hash and the checked GitHub release. No code was replaced.');
+        }
+        $components = self::components($files, $release['files'], $runningHash, $checkedHash);
+        $needsInstall = $installed === null || $components['app_update'] || $components['loader_update'];
+        if (!$needsInstall && $integrityChanged) {
+            // A manually uploaded copy matches the checked bootstrap exactly.
+            self::recordManualLoader($home, $loader, $runningHash, $release['sha']);
+            $integrityChanged = false;
+        }
+        return $components + ['installed' => $installed, 'files' => $files, 'running_loader_hash' => $runningHash,
+            'integrity_changed' => $integrityChanged, 'needs_install' => $needsInstall];
+    }
+
+    public static function checkedStatus(array $installed, array $release, array $components, string $runningHash, bool $integrityChanged): array
+    {
+        return ['state' => $components['app_update'] || $components['loader_update'] ? 'update_available' : 'up_to_date',
+            'installed_sha' => $installed['sha'], 'latest_sha' => $release['sha'], 'app_update' => $components['app_update'],
+            'loader_update' => $components['loader_update'], 'integrity_changed' => $integrityChanged,
+            'running_loader_hash' => $runningHash, 'expected_loader_hash' => $release['bootstrap_hash'],
+            'release_title' => $release['title'], 'correlation_id' => AIcontrolInstaller::$operation['correlation_id'],
+            'checked_at' => $release['checked_at'], 'expires_at' => $release['checked_at'] + 900];
+    }
+
     public static function availability(string $home, string $loader, bool $refresh = false): array
     {
         $current = AIcontrolInstaller::readJson($home . '/current.json');
@@ -5216,13 +5264,8 @@ final class AIcontrolUpdates
                 $release = AIcontrolInstaller::check(AICONTROL_RELEASE_REF);
                 $currentFiles = AIcontrolInstaller::manifest(file_get_contents($home . '/releases/' . AIcontrolInstaller::sha($current['sha']) . '/release-manifest.json'));
                 $components = self::components($currentFiles, $release['files'], $actualHash, $release['bootstrap_hash']);
-                $loaderUpdate = $components['loader_update']; $appUpdate = $components['app_update'];
                 $integrityChanged = !hash_equals($baseline['loader_sha256'], $actualHash);
-                $status = ['state' => $appUpdate || $loaderUpdate ? 'update_available' : 'up_to_date',
-                    'installed_sha' => $current['sha'], 'latest_sha' => $release['sha'], 'app_update' => $appUpdate,
-                    'loader_update' => $loaderUpdate, 'integrity_changed' => $integrityChanged,
-                    'running_loader_hash' => $actualHash, 'expected_loader_hash' => $release['bootstrap_hash'],
-                    'release_title' => $release['title'], 'correlation_id' => AIcontrolInstaller::$operation['correlation_id'], 'checked_at' => time(), 'expires_at' => time() + 900];
+                $status = self::checkedStatus($current, $release, $components, $actualHash, $integrityChanged);
             } catch (Throwable $failure) {
                 $waiting = str_contains($failure->getMessage(), 'required GitHub Actions check') || str_contains($failure->getMessage(), 'Required check planning-panel');
                 $status = ['state' => $waiting ? 'checks_pending' : 'check_failed', 'installed_sha' => $current['sha'], 'running_loader_hash' => $actualHash,
@@ -5257,6 +5300,12 @@ final class AIcontrolUpdates
         }
     }
 
+    private static function recordManualLoader(string $home, string $loader, string $hash, string $sourceSha): void
+    {
+        self::save($home, 'bootstrap-state.json', ['event' => 'bootstrap.manual_verified', 'loader_sha256' => $hash,
+            'loader_path_sha256' => hash('sha256', $loader), 'source_commit' => $sourceSha]);
+    }
+
     public static function prepareBootstrap(string $home, string $loader, string $staged, string $expected, string $sourceSha): array
     {
         $baseline = self::baseline($home, $loader);
@@ -5265,7 +5314,7 @@ final class AIcontrolUpdates
             if (!hash_equals($expected, $actualHash)) {
                 throw new RuntimeException('The current loader differs from its saved hash. It was preserved; verify the uploaded file before updating.');
             }
-            self::save($home, 'bootstrap-state.json', ['event' => 'bootstrap.manual_verified', 'loader_sha256' => $actualHash, 'loader_path_sha256' => hash('sha256', $loader), 'source_commit' => $sourceSha]);
+            self::recordManualLoader($home, $loader, $actualHash, $sourceSha);
         }
         if (is_link($staged) || !is_file($staged) || !hash_equals($expected, hash_file('sha256', $staged))) {
             throw new RuntimeException('The staged loader does not match the checked release hash.');
@@ -6041,7 +6090,7 @@ final class AIcontrolInstaller
         }
     }
 
-    public static function verify(string $release, string $manifestHash): void
+    public static function verify(string $release, string $manifestHash): array
     {
         if (is_link($release) || !is_dir($release)) {
             throw new RuntimeException('Release directory is unsafe.');
@@ -6050,7 +6099,8 @@ final class AIcontrolInstaller
         if (!hash_equals($manifestHash, hash('sha256', $raw))) {
             throw new RuntimeException('Installed manifest was modified.');
         }
-        $files = self::manifest($raw);
+        $applicationFiles = self::manifest($raw);
+        $files = $applicationFiles;
         $bootstrap = json_decode($raw, true, 32, JSON_THROW_ON_ERROR)['bootstrap'] ?? null;
         if ($bootstrap !== null) { $files['.bootstrap-loader.php'] = $bootstrap['sha256']; }
         $seen = [];
@@ -6067,6 +6117,20 @@ final class AIcontrolInstaller
                 throw new RuntimeException('Installed release was modified.');
             }
         }
+        return $applicationFiles;
+    }
+
+    /** @return resource */
+    public static function deploymentLock(string $home)
+    {
+        $path = $home . '/deployment.lock';
+        if (is_link($path)) { throw new RuntimeException('Unsafe deployment lock.'); }
+        $lock = fopen($path, 'c');
+        if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+            if (is_resource($lock)) { fclose($lock); }
+            throw new RuntimeException('An installation is in progress. Try again shortly.');
+        }
+        return $lock;
     }
 
     public static function removeStage(string $stage): void
@@ -6154,6 +6218,7 @@ $entry = preg_match('~^/[A-Za-z0-9_./-]+\.php$~D', $entry) ? $entry : '/loader.p
 $location = __DIR__ . '/.aicontrol-location.php';
 $home = null;
 $message = '';
+$matchedRelease = null;
 try {
     if (PHP_VERSION_ID < 80200 || PHP_VERSION_ID >= 80600) {
         throw new RuntimeException('PHP 8.2–8.5 is required.');
@@ -6192,14 +6257,7 @@ try {
         if (realpath($home . '/releases') !== $home . '/releases' || (fileperms($home . '/releases') & 0777) !== 0700) {
             throw new RuntimeException('Unsafe releases directory.');
         }
-        $lockPath = $home . '/deployment.lock';
-        if (is_link($lockPath)) {
-            throw new RuntimeException('Unsafe deployment lock.');
-        }
-        $lock = fopen($lockPath, 'c');
-        if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
-            throw new RuntimeException('An installation is in progress. Try again shortly.');
-        }
+        $lock = AIcontrolInstaller::deploymentLock($home);
         AIcontrolPin::relocate($pinMarker, $home);
         if (!($config['pin_required'] ?? false)) {
             $config['pin_required'] = true;
@@ -6308,22 +6366,38 @@ try {
                 }
                 AIcontrolInstaller::writeLocation($location, ['home' => $home, 'roots' => $roots, 'storage_policy' => $automatic['policy_version'], 'storage_rule' => $automatic['rule'], 'signing_public_key' => $signer->identity()['public_key'], 'pin_required' => true]);
             }
-            $directory = $home;
             if (isset($config)) {
                 $roots = $config['roots'];
             }
-            AIcontrolUpdates::baseline($home, __FILE__);
             $correlationId = bin2hex(random_bytes(16));
             AIcontrolInstaller::$operation = ['correlation_id' => $correlationId, 'repository' => AICONTROL_REPOSITORY, 'source_commit' => null];
             $selection = AIcontrolInstaller::check(AICONTROL_RELEASE_REF);
-            $selection['home'] = $directory;
-            $selection['roots'] = $roots;
-            $selection['access_mode'] = $accessMode;
-            $selection['host_identity'] = $identity;
-            $selection['correlation_id'] = $correlationId;
-            $selection['proof'] = $signer->record(AIcontrolInstaller::selectionPayload($selection));
-            $_SESSION['selection'] = $selection;
-            $message = 'GitHub checked. Review the exact commit below; the selection expires in ten minutes.';
+            $lock = AIcontrolInstaller::deploymentLock($home);
+            try {
+                AIcontrolInstaller::recover($home);
+                $review = AIcontrolUpdates::review($home, __FILE__, $selection);
+                if ($review['installed'] !== null) {
+                    $status = AIcontrolUpdates::checkedStatus($review['installed'], $selection, $review, $review['running_loader_hash'], $review['integrity_changed']);
+                    AIcontrolUpdates::save($home, 'update-status.json', ['event' => 'update.availability'] + $status);
+                }
+                if (!$review['needs_install']) {
+                    $matchedRelease = $selection['sha'];
+                } else {
+                    $selection['home'] = $home;
+                    $selection['roots'] = $roots;
+                    $selection['access_mode'] = $accessMode;
+                    $selection['host_identity'] = $identity;
+                    $selection['correlation_id'] = $correlationId;
+                    $selection['proof'] = $signer->record(AIcontrolInstaller::selectionPayload($selection));
+                    $_SESSION['selection'] = $selection;
+                    $message = $review['loader_update'] && !$review['app_update']
+                        ? 'A loader update is available. The workspace files already match.'
+                        : 'GitHub checked. Review the exact commit below. The selection expires in ten minutes.';
+                }
+            } finally {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
         } elseif ($action === 'install') {
             $selected = $_SESSION['selection'] ?? [];
             AIcontrolProgress::stage(1, 'Verify the selection', 'Confirm the exact commit, signed selection and expiry.');
@@ -6334,103 +6408,93 @@ try {
             AIcontrolInstaller::verifySelection($selected, $signer);
             unset($_SESSION['selection']); // one checked selection permits one installation attempt
             if (AIcontrolProgress::$stream) { session_write_close(); }
-            $lock = fopen($home . '/deployment.lock', 'c');
-            if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
-                throw new RuntimeException('Another installation is in progress.');
-            }
+            $lock = AIcontrolInstaller::deploymentLock($home);
             AIcontrolInstaller::$operation = ['correlation_id' => $selected['correlation_id'], 'repository' => AICONTROL_REPOSITORY, 'source_commit' => $selected['sha'], 'manifest_hash' => $selected['manifest_hash']];
             $activated = false;
             try {
                 AIcontrolInstaller::recover($home);
-                AIcontrolProgress::stage(2, 'Verify installed hashes', 'Compare saved file hashes and the pinned server signing identity.');
-                $baseline = AIcontrolUpdates::baseline($home, __FILE__);
-                $runningHash = hash_file('sha256', __FILE__);
-                if (!hash_equals($baseline['loader_sha256'], $runningHash) && (!is_string($selected['bootstrap_hash'] ?? null) || !hash_equals($selected['bootstrap_hash'], $runningHash))) {
-                    throw new RuntimeException('The current loader differs from its saved hash and the checked GitHub release. No code was replaced.');
-                }
-                if (is_file($home . '/current.json')) {
-                    $current = AIcontrolInstaller::readJson($home . '/current.json');
-                    AIcontrolInstaller::verify($home . '/releases/' . AIcontrolInstaller::sha($current['sha']), $current['manifest_hash']);
-                }
-                $signer->record(AIcontrolInstaller::$operation + ['event' => 'update.requested', 'prior_commit' => $current['sha'] ?? null]);
-                AIcontrolProgress::stage(3, 'Confirm GitHub checks', 'Require successful checks for this exact commit.');
-                AIcontrolInstaller::checks($selected['sha']);
-                AIcontrolProgress::stage(4, 'Download the release', 'Download directly from GitHub to this server.');
-                $archive = AIcontrolInstaller::request('https://api.github.com/repos/' . AICONTROL_REPOSITORY . '/zipball/' . $selected['sha']);
-                $zipPath = $home . '/download-' . bin2hex(random_bytes(8)) . '.zip';
-                file_put_contents($zipPath, $archive);
-                $stage = $home . '/releases/stage-' . bin2hex(random_bytes(8));
-                try {
-                    AIcontrolProgress::stage(5, 'Verify the download', 'Validate archive paths, syntax and every manifest checksum.');
-                    AIcontrolInstaller::stage($zipPath, $stage, $selected);
-                } catch (Throwable $error) {
-                    AIcontrolInstaller::removeStage($stage);
-                    throw $error;
-                } finally {
-                    unlink($zipPath);
-                }
-                $release = $home . '/releases/' . $selected['sha'];
-                if (file_exists($release)) {
-                    AIcontrolInstaller::removeStage($stage);
-                    AIcontrolInstaller::verify($release, $selected['manifest_hash']);
-                } elseif (!rename($stage, $release)) {
-                    throw new RuntimeException('Cannot retain the staged release.');
-                }
-                AIcontrolProgress::stage(6, 'Prepare recovery backups', 'Keep prior code and loader; leave PIN, keys and runtime data untouched.');
-                $previousFiles = [];
-                if (isset($current['sha'])) {
-                    $previousFiles = AIcontrolInstaller::manifest(file_get_contents($home . '/releases/' . $current['sha'] . '/release-manifest.json'));
-                }
-                $releaseManifest = json_decode(file_get_contents($release . '/release-manifest.json'), true, 32, JSON_THROW_ON_ERROR);
-                $bootstrapPlan = null;
-                $oldLoaderHash = hash_file('sha256', __FILE__);
-                if (isset($releaseManifest['bootstrap'])) {
-                    $bootstrapPlan = ['path' => __FILE__, 'staged' => $release . '/.bootstrap-loader.php',
-                        'state' => AIcontrolUpdates::prepareBootstrap($home, __FILE__, $release . '/.bootstrap-loader.php', $releaseManifest['bootstrap']['sha256'], $selected['sha'])];
-                }
-                $updateSummary = ['source_commit' => $selected['sha'], 'title' => $selected['title'] ?? 'Checked release',
-                    'changes' => AIcontrolUpdates::changedFiles($previousFiles, $releaseManifest['files']),
-                    'loader_updated' => isset($releaseManifest['bootstrap']) && !hash_equals($oldLoaderHash, $releaseManifest['bootstrap']['sha256']),
-                    'loader_hash' => $releaseManifest['bootstrap']['sha256'] ?? $oldLoaderHash,
-                    'manifest_hash' => $selected['manifest_hash']];
-                $target = ['sha' => $selected['sha'], 'manifest_hash' => $selected['manifest_hash'], 'bootstrap_hash' => $updateSummary['loader_hash']];
-                AIcontrolProgress::stage(7, 'Activate and check the workspace', 'Activate checked files and verify private configuration and database readability.');
-                AIcontrolInstaller::activate($home, $target, static function () use ($home, $release, $selected): void {
-                    AIcontrolInstaller::verify($release, $selected['manifest_hash']);
-                    require_once $release . '/src/PrivateStorage.php';
-                    require_once $release . '/src/PanelStore.php';
-                    $runtime = $home . '/runtime';
-                    if (!is_dir($runtime)) {
-                        $journal = AIcontrolInstaller::readJson($home . '/journal.json');
-                        if (!is_file($home . '/bootstrap.json') || ($journal['previous'] ?? null) !== null) {
-                            throw new RuntimeException('Existing runtime is missing; refusing to recreate private state.');
+                AIcontrolProgress::stage(2, 'Compare installed files', 'Verify the workspace and loader hashes against the checked release.');
+                $review = AIcontrolUpdates::review($home, __FILE__, $selected);
+                if (!$review['needs_install']) {
+                    $matchedRelease = $selected['sha'];
+                } else {
+                    $signer->record(AIcontrolInstaller::$operation + ['event' => 'update.requested', 'prior_commit' => $review['installed']['sha'] ?? null]);
+                    AIcontrolProgress::stage(3, 'Confirm GitHub checks', 'Require successful checks for this exact commit.');
+                    AIcontrolInstaller::checks($selected['sha']);
+                    AIcontrolProgress::stage(4, 'Download the release', 'Download directly from GitHub to this server.');
+                    $archive = AIcontrolInstaller::request('https://api.github.com/repos/' . AICONTROL_REPOSITORY . '/zipball/' . $selected['sha']);
+                    $zipPath = $home . '/download-' . bin2hex(random_bytes(8)) . '.zip';
+                    file_put_contents($zipPath, $archive);
+                    $stage = $home . '/releases/stage-' . bin2hex(random_bytes(8));
+                    try {
+                        AIcontrolProgress::stage(5, 'Verify the download', 'Validate archive paths, syntax and every manifest checksum.');
+                        AIcontrolInstaller::stage($zipPath, $stage, $selected);
+                    } catch (Throwable $error) {
+                        AIcontrolInstaller::removeStage($stage);
+                        throw $error;
+                    } finally {
+                        unlink($zipPath);
+                    }
+                    $release = $home . '/releases/' . $selected['sha'];
+                    if (file_exists($release)) {
+                        AIcontrolInstaller::removeStage($stage);
+                        AIcontrolInstaller::verify($release, $selected['manifest_hash']);
+                    } elseif (!rename($stage, $release)) {
+                        throw new RuntimeException('Cannot retain the staged release.');
+                    }
+                    AIcontrolProgress::stage(6, 'Prepare recovery backups', 'Keep prior code and loader; leave PIN, keys and runtime data untouched.');
+                    $releaseManifest = json_decode(file_get_contents($release . '/release-manifest.json'), true, 32, JSON_THROW_ON_ERROR);
+                    $bootstrapPlan = null;
+                    $oldLoaderHash = $review['running_loader_hash'];
+                    if (isset($releaseManifest['bootstrap'])) {
+                        $bootstrapPlan = ['path' => __FILE__, 'staged' => $release . '/.bootstrap-loader.php',
+                            'state' => AIcontrolUpdates::prepareBootstrap($home, __FILE__, $release . '/.bootstrap-loader.php', $releaseManifest['bootstrap']['sha256'], $selected['sha'])];
+                    }
+                    $updateSummary = ['source_commit' => $selected['sha'], 'title' => $selected['title'] ?? 'Checked release',
+                        'changes' => AIcontrolUpdates::changedFiles($review['files'], $releaseManifest['files']),
+                        'loader_updated' => isset($releaseManifest['bootstrap']) && !hash_equals($oldLoaderHash, $releaseManifest['bootstrap']['sha256']),
+                        'loader_hash' => $releaseManifest['bootstrap']['sha256'] ?? $oldLoaderHash,
+                        'manifest_hash' => $selected['manifest_hash']];
+                    $target = ['sha' => $selected['sha'], 'manifest_hash' => $selected['manifest_hash'], 'bootstrap_hash' => $updateSummary['loader_hash']];
+                    AIcontrolProgress::stage(7, 'Activate and check the workspace', 'Activate checked files and verify private configuration and database readability.');
+                    AIcontrolInstaller::activate($home, $target, static function () use ($home, $release, $selected): void {
+                        AIcontrolInstaller::verify($release, $selected['manifest_hash']);
+                        require_once $release . '/src/PrivateStorage.php';
+                        require_once $release . '/src/PanelStore.php';
+                        $runtime = $home . '/runtime';
+                        if (!is_dir($runtime)) {
+                            $journal = AIcontrolInstaller::readJson($home . '/journal.json');
+                            if (!is_file($home . '/bootstrap.json') || ($journal['previous'] ?? null) !== null) {
+                                throw new RuntimeException('Existing runtime is missing; refusing to recreate private state.');
+                            }
+                            $bootstrap = AIcontrolInstaller::readJson($home . '/bootstrap.json');
+                            mkdir($runtime, 0700);
+                            new \AIcontrol\PanelStore($runtime . '/panel.sqlite', true);
+                            mkdir($runtime . '/sessions', 0700);
+                            AIcontrolInstaller::jsonFile($runtime . '/config.json', ['version' => 2, 'public_roots' => $bootstrap['roots'], 'access_mode' => $bootstrap['access_mode']]);
                         }
-                        $bootstrap = AIcontrolInstaller::readJson($home . '/bootstrap.json');
-                        mkdir($runtime, 0700);
-                        new \AIcontrol\PanelStore($runtime . '/panel.sqlite', true);
-                        mkdir($runtime . '/sessions', 0700);
-                        AIcontrolInstaller::jsonFile($runtime . '/config.json', ['version' => 2, 'public_roots' => $bootstrap['roots'], 'access_mode' => $bootstrap['access_mode']]);
+                        $runtimeConfig = \AIcontrol\PrivateStorage::config($runtime);
+                        if ($runtimeConfig['access_mode'] === 'password') {
+                            // Explicit no-app-password upgrade. Retain the legacy hash/version
+                            // for compatibility with retained old code; it is not used now.
+                            $runtimeConfig['access_mode'] = $selected['access_mode'];
+                            AIcontrolInstaller::jsonFile($runtime . '/config.json', $runtimeConfig);
+                        }
+                        (new \AIcontrol\PanelStore($runtime . '/panel.sqlite'))->snapshot();
+                    }, $bootstrapPlan);
+                    if ($bootstrapPlan === null) { AIcontrolProgress::stage(8, 'Keep the current loader', 'This release does not include a bootstrap replacement.'); }
+                    $activated = true;
+                    AIcontrolProgress::stage(9, 'Save the update result', 'Retain signed evidence and the exact hashes now installed.');
+                    $completed = $signer->record(AIcontrolInstaller::$operation + ['event' => 'update.completed', 'outcome' => 'local_readiness_passed']);
+                    if (is_file($home . '/bootstrap.json')) {
+                        unlink($home . '/bootstrap.json');
                     }
-                    $runtimeConfig = \AIcontrol\PrivateStorage::config($runtime);
-                    if ($runtimeConfig['access_mode'] === 'password') {
-                        // Explicit no-app-password upgrade. Retain the legacy hash/version
-                        // for compatibility with retained old code; it is not used now.
-                        $runtimeConfig['access_mode'] = $selected['access_mode'];
-                        AIcontrolInstaller::jsonFile($runtime . '/config.json', $runtimeConfig);
-                    }
-                    (new \AIcontrol\PanelStore($runtime . '/panel.sqlite'))->snapshot();
-                }, $bootstrapPlan);
-                if ($bootstrapPlan === null) { AIcontrolProgress::stage(8, 'Keep the current loader', 'This release does not include a bootstrap replacement.'); }
-                $activated = true;
-                AIcontrolProgress::stage(9, 'Save the update result', 'Retain signed evidence and the exact hashes now installed.');
-                $completed = $signer->record(AIcontrolInstaller::$operation + ['event' => 'update.completed', 'outcome' => 'local_readiness_passed']);
-                if (is_file($home . '/bootstrap.json')) {
-                    unlink($home . '/bootstrap.json');
+                    $receiptId = AIcontrolSigning::verify($completed, $signer->identity()['public_key'])['receipt_id'];
+                    AIcontrolUpdates::save($home, 'last-update.json', ['event' => 'update.summary', 'summary' => $updateSummary, 'completed_at' => time(), 'receipt_id' => $receiptId]);
+                    AIcontrolUpdates::save($home, 'update-status.json', ['event' => 'update.availability', 'state' => 'up_to_date', 'installed_sha' => $selected['sha'], 'latest_sha' => $selected['sha'], 'loader_update' => false, 'app_update' => false, 'integrity_changed' => false, 'running_loader_hash' => hash_file('sha256', __FILE__), 'checked_at' => time(), 'expires_at' => time() + 900]);
+                    $completedReceipt = $receiptId;
+                    $message = 'Installed checked commit ' . $selected['sha'] . '. Open the panel below.';
                 }
-                $message = 'Installed checked commit ' . $selected['sha'] . '. Open the panel below.';
-                $completedReceipt = AIcontrolSigning::verify($completed, $signer->identity()['public_key'])['receipt_id'];
-                AIcontrolUpdates::save($home, 'last-update.json', ['event' => 'update.summary', 'summary' => $updateSummary, 'completed_at' => time(), 'receipt_id' => $completedReceipt]);
-                AIcontrolUpdates::save($home, 'update-status.json', ['event' => 'update.availability', 'state' => 'up_to_date', 'installed_sha' => $selected['sha'], 'latest_sha' => $selected['sha'], 'loader_update' => false, 'app_update' => false, 'integrity_changed' => false, 'running_loader_hash' => hash_file('sha256', __FILE__), 'checked_at' => time(), 'expires_at' => time() + 900]);
             } catch (Throwable $error) {
                 $signer->record(AIcontrolInstaller::$operation + ['event' => 'update.stopped', 'outcome' => $activated ? 'code_activated_receipt_or_cleanup_failed' : 'installation_failed_or_recovered']);
                 throw $error;
@@ -6449,9 +6513,13 @@ try {
         ? $error->getMessage() : 'Installation failed safely. Inspect server configuration and retained private state.';
 }
 
+if ($matchedRelease !== null) {
+    $message = 'The workspace and loader match the checked release.';
+}
 if (AIcontrolProgress::$stream) {
     $success = isset($completedReceipt);
-    AIcontrolProgress::emit(['event' => $success ? 'complete' : 'error', 'message' => $message, 'summary' => $success ? ($updateSummary ?? []) : null]);
+    $event = $matchedRelease !== null ? 'up_to_date' : ($success ? 'complete' : 'error');
+    AIcontrolProgress::emit(['event' => $event, 'message' => $message, 'summary' => $success ? $updateSummary : null]);
     return;
 }
 if (isset($_GET['update_api'])) {
@@ -6475,16 +6543,21 @@ if ($home !== null && is_file($home . '/last-update.json')) {
 }
 $selected = is_array($_SESSION['selection'] ?? null) ? $_SESSION['selection'] : null;
 $hasInstalled = $installedState !== null;
-$finished = isset($completedReceipt);
+$finished = isset($completedReceipt) || $matchedRelease !== null;
 $expired = $selected !== null && (time() - $selected['checked_at'] >= 600 || $selected['checked_at'] > time());
-echo '<div class="setup-content"><div class="setup-heading"><div class="eyebrow">' . ($hasInstalled ? 'APPLICATION UPDATES' : 'LET’S MAKE IT YOURS') . '</div><h1>' . ($hasInstalled ? 'Keep your workspace moving.' : 'Set up your workspace.') . '</h1><p>We handle the settings. You review the release and choose when to install.</p></div><div class="setup-steps" aria-label="Installation progress">';
-foreach (['Check release', 'Review & install', 'Open workspace'] as $index => $step) {
-    $number = $index + 1;
+echo '<div class="setup-content"><div class="setup-heading"><div class="eyebrow">' . ($hasInstalled ? 'APPLICATION UPDATES' : 'LET’S MAKE IT YOURS') . '</div><h1>' . ($hasInstalled ? 'Keep your workspace moving.' : 'Set up your workspace.') . '</h1><p>We handle the settings. You review the release and choose when to install.</p></div>';
+if ($matchedRelease !== null) {
+    echo '<div class="alert alert-success" role="status" data-update-current="' . $escape($matchedRelease) . '"><strong>You’re up to date.</strong> ' . $escape($message) . '</div>';
+} else {
+    echo '<div class="setup-steps" aria-label="Installation progress">';
     $active = $finished ? 3 : ($selected !== null ? 2 : 1);
-    echo '<div class="setup-step ' . ($number < $active ? 'done' : ($number === $active ? 'active' : '')) . '"><span>' . ($number < $active ? AIcontrolUi::icon('check') : $number) . '</span>' . $step . '</div>';
+    foreach (['Check release', 'Review & install', 'Open workspace'] as $index => $step) {
+        $number = $index + 1;
+        echo '<div class="setup-step ' . ($number < $active ? 'done' : ($number === $active ? 'active' : '')) . '"><span>' . ($number < $active ? AIcontrolUi::icon('check') : $number) . '</span>' . $step . '</div>';
+    }
+    echo '</div>';
 }
-echo '</div>';
-if ($message !== '') {
+if ($matchedRelease === null && $message !== '') {
     echo '<div class="alert ' . ((http_response_code() ?: 200) >= 400 ? 'alert-danger' : ($finished ? 'alert-success' : 'alert-info')) . '" role="' . ((http_response_code() ?: 200) >= 400 ? 'alert' : 'status') . '">' . $escape($message) . '</div>';
 }
 if ($selected !== null) {
@@ -6492,10 +6565,15 @@ if ($selected !== null) {
 }
 if ($lastUpdate !== null && isset($lastUpdate['summary'])) {
     $summary = $lastUpdate['summary'];
-    echo '<section class="card setup-card mt-3"><div class="card-header"><h2 class="card-title">What was updated</h2><span class="status-pill green ms-auto">Verified result</span></div><div class="card-body"><p class="setup-copy">' . $escape($summary['title'] ?? 'Checked release') . '</p><dl class="setup-facts"><dt>Completed</dt><dd>' . AIcontrolUi::e(AIcontrolUi::time((int) $lastUpdate['completed_at'])) . '</dd><dt>Release commit</dt><dd class="mono">' . $escape($summary['source_commit']) . '</dd><dt>Loader</dt><dd>' . (!empty($summary['loader_updated']) ? 'Updated and verified' : 'Already matched the checked hash') . '</dd><dt>Retained</dt><dd>PIN, signing identity and project data</dd></dl><details><summary>Changed files and hashes</summary><dl class="setup-facts"><dt>Loader SHA-256</dt><dd><code>' . $escape($summary['loader_hash']) . '</code></dd><dt>Manifest SHA-256</dt><dd><code>' . $escape($summary['manifest_hash']) . '</code></dd></dl>';
+    echo '<section class="card setup-card mt-3"><div class="card-header"><h2 class="card-title">Last installation</h2><span class="status-pill green ms-auto">Verified result</span></div><div class="card-body"><p class="setup-copy">' . $escape($summary['title'] ?? 'Checked release') . '</p><dl class="setup-facts"><dt>Completed</dt><dd>' . AIcontrolUi::e(AIcontrolUi::time((int) $lastUpdate['completed_at'])) . '</dd><dt>Release commit</dt><dd class="mono">' . $escape($summary['source_commit']) . '</dd><dt>Loader</dt><dd>' . (!empty($summary['loader_updated']) ? 'Updated and verified' : 'Already matched the checked hash') . '</dd><dt>Retained</dt><dd>PIN, signing identity and project data</dd></dl><details><summary>Changed files and hashes</summary><dl class="setup-facts"><dt>Loader SHA-256</dt><dd><code>' . $escape($summary['loader_hash']) . '</code></dd><dt>Manifest SHA-256</dt><dd><code>' . $escape($summary['manifest_hash']) . '</code></dd></dl>';
+    if (empty($summary['changes']['added']) && empty($summary['changes']['changed']) && empty($summary['changes']['removed'])) {
+        echo '<p class="muted">Workspace files already matched the checked release.</p>';
+    }
     foreach (['added' => 'Added', 'changed' => 'Changed', 'removed' => 'Removed'] as $kind => $label) {
-        echo '<h3 class="card-title mt-3">' . $label . ' (' . count($summary['changes'][$kind] ?? []) . ')</h3><ul class="muted">';
-        foreach ($summary['changes'][$kind] ?? [] as $path) { echo '<li class="mono">' . $escape($path) . '</li>'; }
+        $paths = $summary['changes'][$kind] ?? [];
+        if ($paths === []) { continue; }
+        echo '<h3 class="card-title mt-3">' . $label . ' (' . count($paths) . ')</h3><ul class="muted">';
+        foreach ($paths as $path) { echo '<li class="mono">' . $escape($path) . '</li>'; }
         echo '</ul>';
     }
     echo '</details></div></section>';
@@ -6511,6 +6589,7 @@ if (isset($_SESSION['csrf'])) {
 if ($home !== null) {
     echo '<details class="setup-details"><summary>Installation details</summary><dl class="setup-facts"><dt>Repository</dt><dd>' . AICONTROL_REPOSITORY . '</dd><dt>Release channel</dt><dd class="mono">' . AICONTROL_RELEASE_REF . '</dd>';
     if ($hasInstalled) { echo '<dt>Installed commit</dt><dd class="mono">' . $escape($installedState['sha']) . '</dd>'; }
+    if ($matchedRelease !== null) { echo '<dt>Checked commit</dt><dd class="mono">' . $escape($matchedRelease) . '</dd>'; }
     if (isset($signer)) {
         echo '<dt>Signing identity</dt><dd><code>' . $escape($signer->identity()['key_id']) . '</code></dd><dt>Public key</dt><dd><a href="' . $escape($entry . '?identity=1') . '">Public verification key</a></dd>';
     }

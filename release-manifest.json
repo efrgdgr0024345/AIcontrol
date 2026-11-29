@@ -3,7 +3,7 @@
     "files": {
         "app.php": "031b76861c650413202b1c66a125b488e2986709cd99cce26f2f32762b850284",
         "assets/panel.css": "37ca8cb03fb3581c250d9fa67f206a634f4d58b09d41526f98d36e79ceafc491",
-        "assets/panel.js": "3d13d67908d0142afdd77e0e3ec38fd83fdb961b2176bb6feef276fa5341c0cc",
+        "assets/panel.js": "0eb5fef560de6ad60024dd541dffa90a879a88cd8ebb163b1c0cd839a25292bd",
         "src/AccessPolicy.php": "44469fc613bb1704d857e06e6d70d484d44083b33753e99feaec93baed561cd8",
         "src/AdminData.php": "6a52c9cc23833ebaada3384d50a1d7a5ef069a3b37aea9424dc79b9e90c413ad",
         "src/AdminDataView.php": "77c0be5d0560cab77fb2454960d96f2fb165a7d3ae1385f0d759acba37a877c9",
@@ -71,13 +71,13 @@
         "src/SystemsAgent.php": "17bd74373fe9cbcce806205a57e169ad9e81f6d247fbcc0d18d4df95b618bdc8",
         "src/SystemsView.php": "bb34b36f0a7ce8f943842d01400dc7f788dbfc6a56403579e7c062ab981dfd4f",
         "src/TermExplainer.php": "480d7ed8c20f43c76303812362e5f3602d70241b785bcb5cf437d5dc2cd3b526",
-        "src/Ui.php": "57aa0f711dcc9848048bc5ddcce6ab80a7a57655aa6e7c8d2e2578c7dc89aa06",
+        "src/Ui.php": "909f10c585d9f8f040786e5414279fc185eee364373da0c036ef48ecf744828e",
         "src/UsageMeter.php": "88ed2aeed6cef6323d852fccd3f223e3a91208ad98a0a6b8c74e6daff65dfa99",
         "src/Vault.php": "5a6972747fd364624b837e32780a2117e0b72ef42a641823eb75e7164de6e438",
         "src/WorkspaceView.php": "331496363f1883e6f2f5d21d47d771f67b9c36d2c63cf37aab7293d20c9249d0"
     },
     "bootstrap": {
         "path": "loader.php",
-        "sha256": "0c14e52740f0d85138a2d3d82b12637b757972c205f0dea69fd515c2222d5f01"
+        "sha256": "df28d02f94aae168da753ee9b2dc77137c74f69e4c329926eb14f21e2439d329"
     }
 }

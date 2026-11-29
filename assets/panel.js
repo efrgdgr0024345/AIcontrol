@@ -66,7 +66,7 @@
     dialog.id = 'update-progress-dialog';
     dialog.className = 'update-dialog';
     dialog.setAttribute('aria-labelledby', 'update-progress-title');
-    dialog.innerHTML = '<div class="update-dialog-body"><div class="eyebrow">VERIFIED SERVER UPDATE</div><h2 id="update-progress-title">Preparing your update</h2><p data-progress-detail aria-live="polite">Confirming the checked selection.</p><progress class="update-progress" max="9" value="0" aria-label="Completed update stages"></progress><p class="muted" data-progress-count>0 of 9 stages complete</p><ol class="update-stage-list" data-progress-stages></ol><div class="update-result" data-progress-result hidden></div><div class="update-dialog-actions" data-progress-actions hidden></div></div>';
+    dialog.innerHTML = '<div class="update-dialog-body"><div class="eyebrow">VERIFIED SERVER UPDATE</div><h2 id="update-progress-title">Preparing your update</h2><p data-progress-detail aria-live="polite">Confirming the checked selection.</p><div data-progress-checklist><progress class="update-progress" max="9" value="0" aria-label="Completed update stages"></progress><p class="muted" data-progress-count>0 of 9 stages complete</p><ol class="update-stage-list" data-progress-stages></ol></div><div class="update-result" data-progress-result hidden></div><div class="update-dialog-actions" data-progress-actions hidden></div></div>';
     dialog.addEventListener('cancel', event => { if (installing) event.preventDefault(); });
     document.body.append(dialog);
     return dialog;
@@ -83,13 +83,14 @@
     const dialog = progressDialog();
     const title = dialog.querySelector('#update-progress-title');
     const detail = dialog.querySelector('[data-progress-detail]');
+    const checklist = dialog.querySelector('[data-progress-checklist]');
     const bar = dialog.querySelector('progress');
     const count = dialog.querySelector('[data-progress-count]');
     const list = dialog.querySelector('[data-progress-stages]');
     const result = dialog.querySelector('[data-progress-result]');
     const actions = dialog.querySelector('[data-progress-actions]');
     list.replaceChildren(); result.replaceChildren(); actions.replaceChildren();
-    result.hidden = true; actions.hidden = true; bar.value = 0;
+    checklist.hidden = false; result.hidden = true; actions.hidden = true; bar.value = 0;
     title.textContent = 'Preparing your update'; detail.textContent = 'Confirming the checked selection.'; count.textContent = '0 of 9 stages complete';
     dialog.dataset.state = 'working';
     if (!dialog.open) dialog.showModal();
@@ -106,24 +107,33 @@
         let item = list.querySelector('[data-step="' + Number(update.step) + '"]');
         if (!item) { item = document.createElement('li'); item.dataset.step = String(update.step); list.append(item); }
         item.textContent = update.label; item.dataset.state = 'working';
-      } else if (update.event === 'complete' || update.event === 'error') {
+      } else if (['complete', 'up_to_date', 'error'].includes(update.event)) {
         finished = true;
         const success = update.event === 'complete';
-        dialog.dataset.state = success ? 'complete' : 'error';
-        title.textContent = success ? 'Update installed' : 'Update stopped';
+        const current = update.event === 'up_to_date';
+        dialog.dataset.state = update.event;
+        title.textContent = {complete: 'Update installed', up_to_date: 'You’re up to date', error: 'Update stopped'}[update.event];
         detail.textContent = update.message;
+        checklist.hidden = current;
         if (success) { bar.value = 9; count.textContent = '9 of 9 stages complete'; for (const item of list.children) item.dataset.state = 'complete'; }
-        result.hidden = false;
         if (update.summary) {
           const summary = document.createElement('ul');
           const changes = update.summary.changes || {};
+          const added = changes.added?.length || 0;
+          const changed = changes.changed?.length || 0;
+          const removed = changes.removed?.length || 0;
+          const workspace = added || changed || removed
+            ? added + ' files added · ' + changed + ' changed · ' + removed + ' removed'
+            : 'Workspace files already matched the checked release.';
           for (const text of [update.summary.loader_updated ? 'Loader updated and its saved hash verified.' : 'Loader already matched the checked hash.',
-            (changes.added?.length || 0) + ' files added · ' + (changes.changed?.length || 0) + ' changed · ' + (changes.removed?.length || 0) + ' removed',
+            workspace,
             'PIN, signing keys and project data retained.']) { const line = document.createElement('li'); line.textContent = text; summary.append(line); }
           result.append(summary);
+          result.hidden = false;
         }
         actions.hidden = false;
-        const destinations = success ? [['Open panel', ''], ['Update details', '?installer=1']] : [['Return to updates', '?installer=1']];
+        const destinations = success || current ? [['Open panel', '']] : [];
+        if (!current) destinations.push([success ? 'Update details' : 'Return to updates', '?installer=1']);
         for (const [text, query] of destinations) {
           const link = document.createElement('a'); link.className = 'btn ' + (actions.childElementCount ? 'btn-outline-secondary' : 'btn-primary'); link.href = destination.pathname + query; link.textContent = text; actions.append(link);
         }

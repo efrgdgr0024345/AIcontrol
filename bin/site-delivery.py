@@ -86,11 +86,15 @@ class Page(HTMLParser):
     def __init__(self, body: str):
         super().__init__(convert_charrefs=True)
         self.forms, self.current, self.technical = [], None, ""
+        self.current_release = None
         self._technical = False
         self.feed(body)
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        candidate = a.get("data-update-current")
+        if candidate and SHA.fullmatch(candidate):
+            self.current_release = candidate
         if tag == "form":
             self.current = {"fields": {}, "disabled": False}
             self.forms.append(self.current)
@@ -233,6 +237,11 @@ class Site:
         self.observe("installed_release", "Installed release identity", "passed", "Authenticated loader status and Admin independently report the same installed release.", installed_sha=sha)
         return {"installed_sha": sha}
 
+    def _files_already_current(self, expected):
+        installed = self.inspect()
+        self.observe("install", "Install the checked release", "skipped", "The installer verified that the requested release matches the workspace and loader files.")
+        return installed | {"expected_release_sha": expected, "install_outcome": "files_already_current"}
+
     def install(self, expected):
         before = self.installed()
         if before == expected:
@@ -244,8 +253,15 @@ class Site:
         if status != 200 or page is None or page.pin_gate() or form is None or not form["fields"].get("csrf"):
             raise DeliveryError("installer_check_form_unavailable", blocked=True)
         status, content_type, body = self.request({"installer": "1"}, {"action": "check", "csrf": form["fields"]["csrf"]})
-        checked = Page(body).form("action", "install") if content_type == "text/html" else None
-        if status != 200 or checked is None or checked["disabled"] or not checked["fields"].get("csrf"):
+        page = Page(body) if status == 200 and content_type == "text/html" else None
+        if page is None or page.pin_gate():
+            raise DeliveryError("required_checks_or_selection_not_ready", blocked=True)
+        if page.current_release:
+            if page.current_release != expected:
+                raise DeliveryError("checked_release_sha_mismatch", blocked=True)
+            return self._files_already_current(expected)
+        checked = page.form("action", "install")
+        if checked is None or checked["disabled"] or not checked["fields"].get("csrf"):
             raise DeliveryError("required_checks_or_selection_not_ready", blocked=True)
         if checked["fields"].get("sha") != expected:
             raise DeliveryError("checked_release_sha_mismatch", blocked=True)
@@ -253,12 +269,17 @@ class Site:
         uncertain = False
         response_failed = False
         try:
-            status, _, _ = self.request({"installer": "1"}, {"action": "install", "sha": expected, "csrf": checked["fields"]["csrf"]})
-            response_failed = status != 200
+            status, content_type, body = self.request({"installer": "1"}, {"action": "install", "sha": expected, "csrf": checked["fields"]["csrf"]})
         except DeliveryError as error:
             if error.blocked:
                 raise
             uncertain = True
+        else:
+            response_failed = status != 200
+            if not response_failed and content_type == "text/html":
+                page = Page(body)
+                if not page.pin_gate() and page.current_release == expected:
+                    return self._files_already_current(expected)
         # The installer consumes its checked selection once and may keep running
         # after a lost response. Reconcile once; never repeat the install POST.
         try:

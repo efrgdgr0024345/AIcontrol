@@ -111,14 +111,29 @@ const {spawn,spawnSync}=require('child_process');
   await page.getByRole('button',{name:'Check again',exact:true}).click();
   await page.getByText('An update is available',{exact:true}).waitFor();
   await page.getByRole('link',{name:'Review update',exact:true}).waitFor();await audit('Update available');
-  for(const scenario of ['success','failure']){
-    const events=[{event:'progress',step:1,total:9,label:'Verify selection',detail:'UI fixture only.'},{event:'progress',step:5,total:9,label:'Verify hashes',detail:'UI fixture only.'}];
-    events.push(scenario==='success'?{event:'complete',message:'UI fixture installation completed.',summary:{loader_updated:true,changes:{added:['example.php'],changed:['loader.php'],removed:[]}}}:{event:'error',message:'UI fixture stopped safely. Prior code retained.'});
+  const updateResults = {
+    success: {event:'complete',message:'UI fixture installation completed.',summary:{loader_updated:true,changes:{added:['example.php'],changed:['app.php'],removed:[]}}},
+    'loader-only': {event:'complete',message:'UI fixture loader installation completed.',summary:{loader_updated:true,changes:{added:[],changed:[],removed:[]}}},
+    'up-to-date': {event:'up_to_date',message:'The workspace and loader match the checked release.'},
+    failure: {event:'error',message:'UI fixture stopped safely. Prior code retained.'}
+  };
+  for(const [scenario, outcome] of Object.entries(updateResults)){
+    const events=[{event:'progress',step:1,total:9,label:'Verify selection',detail:'UI fixture only.'},{event:'progress',step:2,total:9,label:'Verify hashes',detail:'UI fixture only.'},outcome];
     await page.route('**/loader.php?ui_test_stream='+scenario+'&stream=1',route=>route.fulfill({contentType:'application/x-ndjson',body:events.map(event=>JSON.stringify(event)).join('\n')+'\n'}));
     await page.evaluate(({url,scenario})=>{const form=document.createElement('form');form.action=url+'/loader.php?ui_test_stream='+scenario;form.method='post';form.dataset.updateInstall='';const action=document.createElement('input');action.type='hidden';action.name='action';action.value='install';form.append(action);const button=document.createElement('button');button.textContent='Test '+scenario;form.append(button);document.querySelector('main').append(form);},{url:appUrl,scenario});
     await page.getByRole('button',{name:'Test '+scenario,exact:true}).click();
-    const dialog=page.getByRole('dialog');await dialog.getByRole('heading',{name:scenario==='success'?'Update installed':'Update stopped',exact:true}).waitFor();
+    const dialog=page.getByRole('dialog');
+    const heading={complete:'Update installed',up_to_date:'You’re up to date',error:'Update stopped'}[outcome.event];
+    await dialog.getByRole('heading',{name:heading,exact:true}).waitFor();
     if(scenario==='failure'&&await dialog.locator('progress').getAttribute('value')==='9')throw new Error('Failed update displayed 100%');
+    if(scenario==='loader-only'){
+      await dialog.getByText('Loader updated and its saved hash verified.',{exact:true}).waitFor();
+      await dialog.getByText('Workspace files already matched the checked release.',{exact:true}).waitFor();
+    }
+    if(scenario==='up-to-date'){
+      if(await dialog.locator('progress').isVisible())throw new Error('Skipped update displayed installation progress');
+      await dialog.getByRole('link',{name:'Open panel',exact:true}).waitFor();
+    }
     await audit('Update '+scenario);await page.screenshot({path:path.join(artifacts,'ui-update-'+scenario+'.png'),fullPage:true});await page.keyboard.press('Escape');
   }
   updateFixture={state:'up_to_date',installed_sha:'a'.repeat(40),latest_sha:'a'.repeat(40),checked_at:Math.floor(Date.now()/1000)};

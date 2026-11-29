@@ -15,16 +15,20 @@ every five minutes; cached checks do not make more GitHub requests. Check again
 can refresh after a minimum one-minute interval. Failed/pending checks retry on
 a shorter cache; an API failure is never labelled up to date.
 
-The updater compares actual manifest file hashes and the checked bootstrap hash,
-not simply the latest commit date. A documentation-only commit with identical
-deployed bytes does not require an update. A loader-only change is shown as a
-loader update. Required GitHub Actions checks must pass on the exact candidate
-commit before an update is offered. Pending checks remain visible as pending.
+The updater compares the verified workspace file hashes and the running loader
+hash with the checked release. **Check GitHub** shows **You’re up to date** when
+both match, including when a newer commit only changed documentation. The check
+keeps the actual installed commit and last installation result. A loader-only
+release still offers installation and identifies the loader as the change.
+Required GitHub Actions checks must pass on the exact candidate commit before
+an update is offered. Pending checks remain visible as pending.
 
 When an update exists, the navigation badge and **Review update** button appear.
-Review opens application updates: Check GitHub → review the exact signed
-selection → Install this checked commit. Selections still expire in ten minutes,
-are bound to the PIN session identity and can be used for one attempt.
+Open application updates, choose **Check GitHub**, then review and install the
+exact signed selection. Selections expire in ten minutes, are bound to the PIN
+session identity and can be used for one attempt. The server checks both components
+again under the deployment lock before downloading the release. An older review
+tab reports **You’re up to date** if the files already match by then.
 
 ## Saved hashes and trust
 
@@ -71,10 +75,11 @@ The enhanced install form streams newline-delimited JSON with nine actual
 stages: selection, installed hashes, required checks, download, archive/file
 verification, recovery backups, workspace activation/health, loader activation,
 and signed result persistence. The modal displays completed stages, not a made-up
-time estimate or download percentage. A failure stops progress; 100% is shown
-only after a successful completion event. The request may continue server-side
-if the browser disconnects; a missing final response means inspect the saved
-result before repeating the operation.
+time estimate or download percentage. A failure stops progress. The modal reaches
+100% only after a successful completion event. If both components already match,
+the modal shows the up-to-date result after the hash check. The request may
+continue server-side after a browser disconnect. Check the saved result before
+repeating an operation whose final response went missing.
 
 Without JavaScript, the ordinary POST installation still works and returns the
 final result. Some shared hosts buffer streamed HTTP output; they may deliver
@@ -102,9 +107,11 @@ PHP_BINARY=php npm run test:ui
 Generating UI first is essential: the manifest's bootstrap hash covers the
 final, generated standalone loader. Unit tests exercise replacement, stored
 baseline verification, mismatch refusal, rollback and interrupted recovery.
-Browser fixtures exercise available/up-to-date notices and successful/failed
-progress screens without contacting GitHub or a provider. A real GitHub
-installation/self-update remains a separate release validation.
+Browser fixtures exercise available/up-to-date notices, skipped submissions and
+successful/failed progress screens. The disposable standalone HTTP test checks
+matching files at the same and a different commit, a real local loader-only
+activation and a stale review submitted afterward. The fixture supplies GitHub
+responses and the archive. A live GitHub installation remains a separate check.
 
 Release validation for `ca114e2945c98480f655458495f23956dfcafca9` passed a real
 GitHub single-file install and self-replacement, a repeated install, both nine-stage
