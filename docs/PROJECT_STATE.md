@@ -1424,3 +1424,23 @@ On narrow screens a Menu button opens the same list. The overview shows a
 flat queue of tasks awaiting review or attention, recent projects, and
 workspace details on demand. The Research route retains its original shell
 and the full-screen research map.
+
+## Engineering pathways
+
+The Engineering tab asks the owner to choose Scratch, Focused or Structured
+before saving an Everyday intent. Focused is the default choice. Scratch supports
+short notes and owner completion. Focused supports lightweight cycles and owner
+verification with a recorded observation. Structured retains the formal cycle,
+review and evidence rules. NASA Managed retains its own phase and review controls.
+
+The upgrade assigns Structured to Everyday work with formal planning records
+and Focused to intent-only work. The assignment is recorded as a migration
+decision. Owner changes append a profile version, retain existing records and
+make earlier pending advice stale. Promotion offers a setup checklist. Demotion
+requires an owner reason and checks open risks and formal proof obligations.
+
+`everyday_pathways.php`, `everyday_http.py` and `everyday_ui.cjs` exercise
+the SQLite migration, synthetic provider replies, owner boundaries, pathway
+changes and the keyboard and no-JavaScript flows. The Structured and NASA
+Managed suites continue to exercise exact reviewed evidence and phase gates.
+Hosted activation and live provider calls require independent evidence.

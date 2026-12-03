@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace AIcontrol;
 
 use RuntimeException;
+require_once __DIR__.'/EverydayPathway.php';
 
 /** Everyday planning is owner-adopted memory, never an autonomous executor or approval channel. */
 trait EverydayEngineering
@@ -45,6 +46,36 @@ trait EverydayEngineering
             observation TEXT NOT NULL,limitations TEXT NOT NULL,configuration_ref TEXT,
             snapshot_json TEXT NOT NULL,created_by TEXT NOT NULL,created_at INTEGER NOT NULL,
             UNIQUE(project_id,result_key,version));');
+        if (in_array('pathway', array_column($this->rows('PRAGMA table_info(engineering_profile_versions)'), 'name'), true)) {
+            return;
+        }
+        $this->transaction(function (): void {
+            // Check again under the write reservation in case another request upgraded first.
+            if (in_array('pathway', array_column($this->rows('PRAGMA table_info(engineering_profile_versions)'), 'name'), true)) {
+                return;
+            }
+            $this->db->exec("ALTER TABLE engineering_profile_versions ADD COLUMN pathway TEXT CHECK(pathway IN ('scratch','focused','structured'));
+                ALTER TABLE engineering_profile_versions ADD COLUMN pathway_changed_at INTEGER;
+                ALTER TABLE engineering_profile_versions ADD COLUMN pathway_change_reason TEXT;");
+            $now = time();
+            $this->execute("WITH current_everyday AS (
+                SELECT p.*, CASE WHEN EXISTS (
+                    SELECT 1 FROM engineering_object_versions o WHERE o.project_id=p.project_id AND o.kind IN ('pathway','cycle','commitment')
+                ) OR EXISTS (
+                    SELECT 1 FROM nasa_items i WHERE i.project_id=p.project_id AND i.created_by<>'ai_draft'
+                ) OR EXISTS (
+                    SELECT 1 FROM nasa_baselines b WHERE b.project_id=p.project_id
+                ) THEN 'structured' ELSE 'focused' END AS migrated_pathway
+                FROM engineering_profile_versions p WHERE p.mode='everyday' AND NOT EXISTS (
+                    SELECT 1 FROM engineering_profile_versions n WHERE n.project_id=p.project_id AND n.version>p.version
+                )
+            ) INSERT INTO engineering_profile_versions
+                (project_id,version,mode,reason,exposure,revisit,created_by,created_at,pathway,pathway_changed_at,pathway_change_reason)
+            SELECT project_id,version+1,mode,reason,exposure,revisit,'system_migration',?,migrated_pathway,?,
+                CASE migrated_pathway WHEN 'structured' THEN 'Existing planning or formal records retain Structured rules.'
+                ELSE 'Existing intent starts in Focused.' END
+            FROM current_everyday", [$now, $now]);
+        }, false);
     }
     private static function engineeringJson(array $data): string {return json_encode($data,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);}
     public function engineeringProfile(int $id): array
@@ -52,10 +83,21 @@ trait EverydayEngineering
         $this->project($id);$profile=$this->rows('SELECT * FROM engineering_profile_versions WHERE project_id=? ORDER BY version DESC LIMIT 1',[$id])[0]??null;
         return $profile?:['project_id'=>$id,'version'=>0,'mode'=>'rigorous','reason'=>'Existing NASA Managed workspace; no Everyday mode was inferred.','exposure'=>'Everyday exposure has not been assessed.','revisit'=>'An owner may explicitly choose another operating mode.','created_by'=>'legacy_preserved','legacy'=>true];
     }
-    private function engineeringAppendProfile(int $id,int $expected,string $mode,string $reason,string $exposure,string $revisit): void
+    private function engineeringAppendProfile(int $id,int $expected,string $mode,string $reason,string $exposure,string $revisit,?string $pathway): void
     {
-        if((int)$this->engineeringProfile($id)['version']!==$expected)throw new RuntimeException('Operating profile changed. Refresh before choosing a mode.');
-        $this->execute('INSERT INTO engineering_profile_versions(project_id,version,mode,reason,exposure,revisit,created_by,created_at)VALUES(?,?,?,?,?,?,?,?)',[$id,$expected+1,$mode,$reason,$exposure,$revisit,'owner',time()]);
+        $previous = $this->engineeringProfile($id);
+        if ((int)$previous['version'] !== $expected) {
+            throw new RuntimeException('Operating profile changed. Refresh before choosing a pathway.');
+        }
+        $now = time();
+        $changed = $previous['mode'] !== $mode || EverydayPathway::active($previous) !== $pathway;
+        $this->execute('INSERT INTO engineering_profile_versions
+            (project_id,version,mode,reason,exposure,revisit,created_by,created_at,pathway,pathway_changed_at,pathway_change_reason)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)', [
+                $id, $expected + 1, $mode, $reason, $exposure, $revisit, 'owner', $now, $pathway,
+                $changed ? $now : ($previous['pathway_changed_at'] ?? null),
+                $changed ? $reason : ($previous['pathway_change_reason'] ?? null),
+            ]);
     }
     private function engineeringObject(int $id,string $key,?int $version=null): ?array
     {
@@ -85,12 +127,12 @@ trait EverydayEngineering
     }
     public function engineeringContext(int $id): array
     {
-        $state=$this->engineeringState($id);$out=['profile'=>array_intersect_key($state['profile'],array_flip(['version','mode','reason','exposure','revisit'])),'objects'=>[],'links'=>[],'results'=>[],'cycle_configurations'=>[]];
+        $state=$this->engineeringState($id);$out=['profile'=>self::engineeringProfileContext($state['profile']),'objects'=>[],'links'=>[],'results'=>[],'cycle_configurations'=>[]];
         foreach($state['objects'] as $object)$out['objects'][]=array_intersect_key($object,array_flip(['kind','key','version','title','content','state','payload','ref']));
         foreach($state['links'] as $link)$out['links'][]=array_intersect_key($link,array_flip(['link_key','version','from_ref','to_ref','relation','status','payload']));
         foreach($state['results'] as $result)$out['results'][]=array_intersect_key($result,array_flip(['result_key','version','commitment_key','commitment_version','work_state','origin','source','scope','observation','limitations','configuration_ref','snapshot']));
         foreach($state['cycle_events'] as $event)$out['cycle_configurations'][]=array_intersect_key($event,array_flip(['id','cycle_key','cycle_version','event','reason','configuration_sha256','dispositions_json']));
-        $out['full_state_sha256']=hash('sha256',self::engineeringJson($out));$current=$state['active_cycle'];if(!$current)foreach($state['groups']['cycle'] as $cycle)if($cycle['state']==='planned'&&($cycle['payload']['commitment_refs']??[])){$current=$cycle;break;}if(!$current)foreach($state['groups']['cycle'] as $cycle)if($cycle['state']==='planned'){$current=$cycle;break;}$activeWork=[];foreach($current['payload']['commitment_refs']??[] as $ref)$activeWork[explode(':',$ref)[1]??'']=true;
+        $out['full_state_sha256']=hash('sha256',self::engineeringJson($out));$current=self::engineeringCurrentCycle($state);$activeWork=[];foreach($current['payload']['commitment_refs']??[] as $ref)$activeWork[explode(':',$ref)[1]??'']=true;
         $rank=static fn($row)=>match($row['kind']){'intent'=>0,'agreement'=>1,'pathway'=>2,'cycle'=>$row['key']===($current['key']??null)?3:($row['state']==='planned'?5:8),'commitment'=>isset($activeWork[$row['key']])?4:(in_array($row['state'],['planned','reported_in_progress','blocked'],true)?6:9)};
         usort($out['objects'],static fn($a,$b)=>($rank($a)<=>$rank($b))?:strnatcmp($a['key'],$b['key']));$coverage=[];
         foreach(['objects'=>20,'links'=>60,'results'=>8,'cycle_configurations'=>10] as $category=>$limit){$total=count($out[$category]);$out[$category]=array_slice($out[$category],0,$limit);$coverage[]=['category'=>'engineering_'.$category,'included'=>count($out[$category]),'total'=>$total,'omitted'=>max(0,$total-$limit),'summary'=>'Current intent, selected cycle and its commitments are prioritised; omitted records remain in the full state hash and history.'];}
@@ -98,25 +140,161 @@ trait EverydayEngineering
         foreach($out['cycle_configurations'] as &$event){$event['dispositions_excerpted']=strlen($event['dispositions_json'])>1200;$event['dispositions_json']=mb_strcut($event['dispositions_json'],0,1200,'UTF-8');}unset($event);$out['coverage']=$coverage;
         return $out;
     }
-    private function engineeringSeedDefaults(int $id,array $project): void
+    private static function engineeringProfileContext(array $profile): array
     {
-        if(!$this->engineeringObject($id,'INT-001'))$this->engineeringAppendObject($id,'INT-001','intent','Project intent',$project['source']['brief'],'adopted',['users'=>['Not yet specified by the owner.'],'problem'=>$project['source']['brief'],'outcome'=>$project['source']['brief'],'boundaries'=>'Clarify scope before adopting a delivery cycle.','constraints'=>[],'non_goals'=>[]],['source'=>'owner_selected_project_brief'],'owner',0);
-        if(!$this->engineeringObject($id,'AGR-001'))$this->engineeringAppendObject($id,'AGR-001','agreement','Working agreement','The owner chooses commitments and reviews evidence; AI proposes drafts only.','adopted',['responsibilities'=>'The owner decides; collaborators propose and report with explicit source.','review_rhythm'=>'Review each chosen cycle before closure or replan.','evidence_rule'=>'Separate reported work, captured evidence, owner review and explicit verification.','change_rule'=>'Review exact changed versions and retain unresolved obligations.','release_rule'=>'Publishing and running work require their existing explicit authorisation.'],['source'=>'owner_started_everyday_defaults'],'owner',0);
+        return array_intersect_key($profile, array_flip(['version','mode','reason','exposure','revisit']))
+            + array_filter(array_intersect_key($profile, array_flip(['pathway','pathway_changed_at','pathway_change_reason'])), static fn($value) => $value !== null);
     }
-    public function startEveryday(int $id,int $revision): void
+
+    private static function engineeringTags(string $input): array
     {
-        $this->transaction(function()use($id,$revision):void{
-            $project=$this->project($id);if((int)$project['revision']!==$revision)throw new RuntimeException('Project changed. Refresh before starting Everyday work.');
-            $profile=$this->engineeringProfile($id);if($profile['mode']==='everyday')return;
-            $this->engineeringAppendProfile($id,(int)$profile['version'],'everyday','Owner explicitly chose Everyday work.','Unassessed exposure and existing formal obligations remain recorded.','Revisit when consequences, interfaces, evidence or release constraints change.');
-            $this->engineeringSeedDefaults($id,$project);
+        $tags = array_values(array_unique(array_filter(array_map('trim', explode(',', self::text($input, 400, true))), static fn($tag) => $tag !== '')));
+        if (count($tags) > 8 || array_filter($tags, static fn($tag) => mb_strlen($tag, 'UTF-8') > 40)) {
+            throw new RuntimeException('Use at most eight tags of up to 40 characters each.');
+        }
+        return $tags;
+    }
+
+    private function engineeringSeedDefaults(int $id, array $project, string $pathway, string $intent = '', array $tags = []): void
+    {
+        $firstIntent = !$this->engineeringObject($id, 'INT-001');
+        if ($firstIntent) {
+            $content = $intent !== '' ? $intent : $project['source']['brief'];
+            $details = $pathway === 'scratch' ? [] : ['problem'=>$content,'outcome'=>$content];
+            $this->engineeringAppendObject($id, 'INT-001', 'intent', 'Project intent', $content, 'adopted',
+                $details + ['tags'=>$tags,'pathway'=>$pathway],
+                ['source'=>$intent !== '' ? 'owner_intent' : 'owner_selected_project_brief'], 'owner', 0);
+        }
+        if ($pathway === 'structured' && $firstIntent && !$this->engineeringObject($id, 'AGR-001')) {
+            $this->engineeringAppendObject($id,'AGR-001','agreement','Working agreement','The owner chooses commitments and reviews evidence; AI proposes drafts only.','adopted',['responsibilities'=>'The owner decides; collaborators propose and report with explicit source.','review_rhythm'=>'Review each chosen cycle before closure or replan.','evidence_rule'=>'Separate reported work, captured evidence, owner review and explicit verification.','change_rule'=>'Review exact changed versions and retain unresolved obligations.','release_rule'=>'Publishing and running work require their existing explicit authorisation.'],['source'=>'owner_started_everyday_defaults'],'owner',0);
+        }
+    }
+
+    public function startEverydayForSource(string $kind, int $source, string $pathway, string $intent = '', string $tags = ''): int
+    {
+        EverydayPathway::validate($pathway);
+        $intent = self::text($intent, 5000, true);
+        $tags = self::engineeringTags($tags);
+        return $this->transaction(function () use ($kind, $source, $pathway, $intent, $tags): int {
+            $this->source($kind, $source);
+            $existing = $this->rows('SELECT id FROM nasa_projects WHERE source_kind=? AND source_id=?', [$kind, $source])[0] ?? null;
+            if ($existing) {
+                $id = (int)$existing['id'];
+                if (EverydayPathway::active($this->engineeringProfile($id)) === $pathway) {
+                    return $id;
+                }
+                throw new RuntimeException('This project already has an Engineering workspace. Open it to change its pathway.');
+            }
+            $id = $this->insertNasaProject($kind, $source, 'pre');
+            $this->engineeringStart($id, $this->project($id), $pathway, $intent, $tags);
+            return $id;
+        });
+    }
+
+    private function engineeringStart(int $id, array $project, string $pathway, string $intent = '', array $tags = []): void
+    {
+        $profile = $this->engineeringProfile($id);
+        $this->engineeringAppendProfile($id, (int)$profile['version'], 'everyday', 'Owner chose '.EverydayPathway::label($pathway).'.',
+            'Not assessed', 'When the scope or consequences change.', $pathway);
+        $this->engineeringSeedDefaults($id, $project, $pathway, $intent, $tags);
+        $this->bump($id);
+    }
+
+    private function engineeringDemotionBlockers(int $id, string $pathway): array
+    {
+        $blockers = [];
+        foreach ($this->items($id) as $item) {
+            if ($item['created_by'] === 'ai_draft') {
+                continue;
+            }
+            $data = $item['data'];
+            if ($item['kind'] === 'risk' && $item['status'] === 'open') {
+                $score = self::riskScore($data);
+                if ($score === null || $score >= 15) $blockers[] = $item['item_key'];
+            }
+            if ($pathway === 'scratch' && $item['kind'] === 'requirement'
+                && (($data['configuration_required'] ?? false) || ($data['required_configuration_ref'] ?? '') !== '')
+                && !$this->isVerifiedRequirement($id, $item)) {
+                $blockers[] = $item['item_key'];
+            }
+        }
+        return $blockers;
+    }
+
+    private function engineeringPromisePolicy(int $id, array $data, ?array $old): array
+    {
+        unset($data['formality']);
+        if ($old) {
+            $previous = json_decode($old['data_json'], true, 64, JSON_THROW_ON_ERROR);
+            $data += array_intersect_key($previous, array_flip(['formality','required_scope','required_configuration_ref']));
+            if (($previous['configuration_required'] ?? false) === true) {
+                $data['configuration_required'] = true;
+            }
+            return $data;
+        }
+        $pathway = EverydayPathway::active($this->engineeringProfile($id));
+        if ($pathway === 'scratch') {
+            throw new RuntimeException('Choose Focused or Structured to add a tracked promise.');
+        }
+        if ($pathway !== null) {
+            $data['formality'] = $pathway;
+            if ($pathway === 'structured') {
+                $data['configuration_required'] = true;
+            }
+        }
+        return $data;
+    }
+
+    public function setEngineeringPathway(int $id, string $pathway, string $reason, int $revision): void
+    {
+        EverydayPathway::validate($pathway);
+        $this->transaction(function () use ($id, $pathway, $reason, $revision): void {
+            $project = $this->project($id);
+            $profile = $this->engineeringProfile($id);
+            $from = EverydayPathway::active($profile);
+            if ($from === null || (int)$project['revision'] !== $revision) {
+                throw new RuntimeException('Refresh the Everyday workspace before changing its pathway.');
+            }
+            if ($from === $pathway) {
+                return;
+            }
+            $demoting = EverydayPathway::level($pathway) < EverydayPathway::level($from);
+            $reason = self::text($reason, 2000, !$demoting);
+            if ($demoting && ($blocked = $this->engineeringDemotionBlockers($id, $pathway))) {
+                throw new RuntimeException('Resolve these open obligations before lowering formality: '.implode(', ', array_slice($blocked, 0, 12)).'.');
+            }
+            $this->engineeringAppendProfile($id, (int)$profile['version'], 'everyday',
+                $reason ?: 'Owner promoted from '.EverydayPathway::label($from).' to '.EverydayPathway::label($pathway).'.',
+                $profile['exposure'], $profile['revisit'], $pathway);
             $this->bump($id);
         });
     }
-    public function setEngineeringMode(int $id,string $mode,string $reason,string $exposure,string $revisit,int $revision): void
+
+    public function setEngineeringMode(int $id,string $mode,string $reason,string $exposure,string $revisit,int $revision,?string $pathway=null): void
     {
-        if(!in_array($mode,['everyday','rigorous'],true))throw new RuntimeException('Choose Everyday or NASA Managed.');$reason=self::text($reason,2000);$exposure=self::text($exposure,2000);$revisit=self::text($revisit,1000);
-        $this->transaction(function()use($id,$mode,$reason,$exposure,$revisit,$revision):void{$project=$this->project($id);if((int)$project['revision']!==$revision)throw new RuntimeException('Project changed. Refresh before changing operating mode.');$profile=$this->engineeringProfile($id);$this->engineeringAppendProfile($id,(int)$profile['version'],$mode,$reason,$exposure,$revisit);if($mode==='everyday')$this->engineeringSeedDefaults($id,$project);$this->bump($id);});
+        if (!in_array($mode, ['everyday','rigorous'], true)) {
+            throw new RuntimeException('Choose Everyday or NASA Managed.');
+        }
+        $pathway = $mode === 'everyday' ? EverydayPathway::validate($pathway ?? '') : null;
+        $reason=self::text($reason,2000);$exposure=self::text($exposure,2000);$revisit=self::text($revisit,1000);
+        $this->transaction(function () use ($id, $mode, $reason, $exposure, $revisit, $revision, $pathway): void {
+            $project = $this->project($id);
+            $profile = $this->engineeringProfile($id);
+            if ((int)$project['revision'] !== $revision) {
+                throw new RuntimeException('Project changed. Refresh before changing operating mode.');
+            }
+            if ($profile['mode'] === $mode && EverydayPathway::active($profile) !== $pathway) {
+                throw new RuntimeException('Use the pathway decision in the mission panel.');
+            }
+            if ($profile['mode']!==$mode && in_array($pathway, ['scratch', 'focused'], true) && ($blocked = $this->engineeringDemotionBlockers($id, $pathway))) {
+                throw new RuntimeException('Resolve these open obligations before lowering formality: '.implode(', ', array_slice($blocked, 0, 12)).'.');
+            }
+            $this->engineeringAppendProfile($id, (int)$profile['version'], $mode, $reason, $exposure, $revisit, $pathway);
+            if ($pathway !== null) {
+                $this->engineeringSeedDefaults($id, $project, $pathway);
+            }
+            $this->bump($id);
+        });
     }
     private static function engineeringKeys(mixed $value,array $keys): array
     {
@@ -144,34 +322,45 @@ trait EverydayEngineering
         self::engineeringList($value,8,static function($key):void{if(!is_string($key)||!isset(self::everydayPrinciples()[$key]))throw new RuntimeException('Choose a supplied handbook principle; references are resolved by the server.');});
     }
     /** Strict second validation also applies to owner-edited proposals; no authoritative model fields exist. */
-    public static function validateEverydayEnvelope(array $envelope,string $operation): array
+    public static function validateEverydayEnvelope(array $envelope,string $operation,string $pathway='structured'): array
     {
         if(!in_array($operation,['pathway','cycle','posture','drift','formality'],true))throw new RuntimeException('Choose a supported Everyday proposal operation.');
+        EverydayPathway::validateOperation($pathway, $operation);
+        $focused = $pathway === 'focused';
+        $scratch = $pathway === 'scratch';
+        [$minimumCycles, $maximumCycles] = EverydayPathway::cycleRange($pathway);
         self::engineeringKeys($envelope,['headline','next_move','confidence_gap','assumptions','unknowns','owner_decisions','payload']);self::engineeringText($envelope['headline'],300);self::engineeringText($envelope['confidence_gap'],2000);
         $move=self::engineeringKeys($envelope['next_move'],['summary','why_now','record_refs','principle_ids']);self::engineeringText($move['summary'],1200);self::engineeringText($move['why_now'],1600);self::engineeringRefs($move['record_refs']);self::engineeringPrinciples($move['principle_ids']);
         foreach(['assumptions','unknowns'] as $key)self::engineeringList($envelope[$key],8,static fn($v)=>self::engineeringText($v,1000));
         self::engineeringList($envelope['owner_decisions'],8,static function($v):void{self::engineeringKeys($v,['question','consequence']);self::engineeringText($v['question'],1000);self::engineeringText($v['consequence'],1200);});
         $bundle=self::engineeringKeys($envelope['payload'],['objects','promises','risks','decisions','checks','findings','formality']);$ids=[];$kinds=array_fill_keys(['intent','agreement','pathway','cycle','commitment'],0);
         $local=static function($value)use(&$ids):void{if(!is_string($value)||!preg_match('/^[a-z][a-z0-9_-]{0,39}$/D',$value)||isset($ids[$value]))throw new RuntimeException('Local draft IDs must be unique across the whole bundle.');$ids[$value]=true;};
-        self::engineeringList($bundle['objects'],14,static function($object)use(&$kinds,$local):void{
+        if ($scratch) {
+            foreach (['objects','promises','risks','decisions','checks'] as $key) {
+                if ($bundle[$key] !== []) {
+                    throw new RuntimeException('Scratch advice contains an unsupported planning object.');
+                }
+            }
+        }
+        self::engineeringList($bundle['objects'],14,static function($object)use(&$kinds,$local,$focused,$maximumCycles):void{
             self::engineeringKeys($object,['local_id','kind','title','content','record_refs','principle_ids','details']);$local($object['local_id']);
             if(!is_string($object['kind'])||!array_key_exists($object['kind'],$kinds))throw new RuntimeException('Choose a known operating object type.');$kinds[$object['kind']]++;
             self::engineeringText($object['title'],160);self::engineeringText($object['content'],3000);self::engineeringRefs($object['record_refs']);self::engineeringPrinciples($object['principle_ids']);$d=$object['details'];
             if($object['kind']==='intent'){self::engineeringKeys($d,['users','problem','outcome','boundaries','constraints','non_goals']);foreach(['users','constraints','non_goals'] as $key)self::engineeringList($d[$key],8,static fn($v)=>self::engineeringText($v,700));foreach(['problem','outcome','boundaries'] as $key)self::engineeringText($d[$key],1600,$key==='boundaries');}
             elseif($object['kind']==='agreement'){self::engineeringKeys($d,['responsibilities','review_rhythm','evidence_rule','change_rule','release_rule']);foreach($d as $v)self::engineeringText($v,1600);}
-            elseif($object['kind']==='pathway'){self::engineeringKeys($d,['significant_outcome','why_route','cycle_refs','dependencies','uncertainties']);self::engineeringText($d['significant_outcome'],1600);self::engineeringText($d['why_route'],1600);self::engineeringRefs($d['cycle_refs'],6);self::engineeringList($d['uncertainties'],8,static fn($v)=>self::engineeringText($v,1000));self::engineeringList($d['dependencies'],12,static function($v):void{self::engineeringKeys($v,['cycle_ref','depends_on']);self::engineeringRefs([$v['cycle_ref']],1);self::engineeringRefs($v['depends_on'],6);});}
-            elseif($object['kind']==='cycle'){self::engineeringKeys($d,['outcome','scope','exclusions','entry_questions','success_questions','commitment_refs','dependency_refs']);foreach(['outcome','scope','exclusions'] as $key)self::engineeringText($d[$key],1600,$key==='exclusions');foreach(['entry_questions','success_questions'] as $key)self::engineeringList($d[$key],8,static fn($v)=>self::engineeringText($v,800));self::engineeringRefs($d['commitment_refs'],10);self::engineeringRefs($d['dependency_refs'],8);}
-            else{self::engineeringKeys($d,['outcome','scope','promise_refs','risk_refs','decision_refs','check_refs','dependency_refs']);foreach(['outcome','scope'] as $key)self::engineeringText($d[$key],1600);foreach(['promise_refs','risk_refs','decision_refs','check_refs','dependency_refs'] as $key)self::engineeringRefs($d[$key],10);}
+            elseif($object['kind']==='pathway'){self::engineeringKeys($d,['significant_outcome','why_route','cycle_refs','dependencies','uncertainties']);self::engineeringText($d['significant_outcome'],1600);self::engineeringText($d['why_route'],1600);self::engineeringRefs($d['cycle_refs'],$maximumCycles);if($focused&&!$d['cycle_refs'])throw new RuntimeException('A Focused pathway needs at least one cycle.');self::engineeringList($d['uncertainties'],8,static fn($v)=>self::engineeringText($v,1000));self::engineeringList($d['dependencies'],12,static function($v):void{self::engineeringKeys($v,['cycle_ref','depends_on']);self::engineeringRefs([$v['cycle_ref']],1);self::engineeringRefs($v['depends_on'],6);});}
+            elseif($object['kind']==='cycle'){self::engineeringKeys($d,['outcome','scope','exclusions','entry_questions','success_questions','commitment_refs','dependency_refs']);foreach(['outcome','scope','exclusions'] as $key)self::engineeringText($d[$key],1600,$key==='exclusions'||$focused&&$key==='scope');foreach(['entry_questions','success_questions'] as $key)self::engineeringList($d[$key],8,static fn($v)=>self::engineeringText($v,800));self::engineeringRefs($d['commitment_refs'],10);self::engineeringRefs($d['dependency_refs'],8);}
+            else{self::engineeringKeys($d,['outcome','scope','promise_refs','risk_refs','decision_refs','check_refs','dependency_refs']);foreach(['outcome','scope'] as $key)self::engineeringText($d[$key],1600,$focused&&$key==='scope');foreach(['promise_refs','risk_refs','decision_refs','check_refs','dependency_refs'] as $key)self::engineeringRefs($d[$key],10);}
         });
-        foreach($kinds as $kind=>$count)if($count>(['intent'=>1,'agreement'=>1,'pathway'=>1,'cycle'=>6,'commitment'=>5][$kind]))throw new RuntimeException('The Everyday bundle contains too many '.$kind.' objects.');
-        if($operation==='pathway'&&($kinds['pathway']!==1||$kinds['cycle']<3||$kinds['cycle']>6))throw new RuntimeException('A pathway proposal needs one pathway and three to six forecast cycles.');
+        foreach($kinds as $kind=>$count)if($count>(['intent'=>1,'agreement'=>1,'pathway'=>1,'cycle'=>$maximumCycles,'commitment'=>5][$kind]))throw new RuntimeException('The Everyday bundle contains too many '.$kind.' objects.');
+        if($operation==='pathway'&&($kinds['pathway']!==1||$kinds['cycle']<$minimumCycles))throw new RuntimeException('A pathway proposal needs one pathway and '.$minimumCycles.' to '.$maximumCycles.' cycles.');
         if($operation==='cycle'&&$kinds['cycle']!==1)throw new RuntimeException('A cycle proposal needs exactly one bounded cycle.');
         self::engineeringList($bundle['promises'],5,static function($v)use($local):void{self::engineeringKeys($v,['local_id','title','statement','source','method','required_scope']);$local($v['local_id']);foreach(['title'=>160,'statement'=>3000,'source'=>1000] as $key=>$max)self::engineeringText($v[$key],$max);if(!in_array($v['method'],['test','analysis','inspection','demonstration'],true))throw new RuntimeException('Every promise needs a verification method.');if(!in_array($v['required_scope'],['unknown','fixture','local','live_provider','hosted','manual'],true))throw new RuntimeException('Choose a proposed evidence scope; unknown remains unverified.');});
         self::engineeringList($bundle['risks'],5,static function($v)use($local):void{self::engineeringKeys($v,['local_id','title','condition','owner','response','category','exposure']);$local($v['local_id']);foreach(['title'=>160,'condition'=>3000,'owner'=>160,'response'=>2000,'exposure'=>1600] as $key=>$max)self::engineeringText($v[$key],$max);if(!in_array($v['category'],['hallucinated_evidence','requirement_drift','overconfidence','context_loss','interface_mismatch','unverifiable_claim','other'],true))throw new RuntimeException('Choose a supplied uncertainty category.');});
         self::engineeringList($bundle['decisions'],5,static function($v)use($local):void{self::engineeringKeys($v,['local_id','title','rationale','alternatives','revisit']);$local($v['local_id']);foreach(['title'=>160,'rationale'=>3000,'alternatives'=>2000,'revisit'=>1000] as $key=>$max)self::engineeringText($v[$key],$max);});
-        self::engineeringList($bundle['checks'],8,static function($v)use($local):void{self::engineeringKeys($v,['local_id','title','promise_refs','observation','contradiction','method','configuration','scope','limitations']);$local($v['local_id']);self::engineeringRefs($v['promise_refs'],5);foreach(['title'=>160,'observation'=>1600,'contradiction'=>1600,'configuration'=>1000,'limitations'=>1600] as $key=>$max)self::engineeringText($v[$key],$max);if(!in_array($v['method'],['test','analysis','inspection','demonstration'],true)||!in_array($v['scope'],['synthetic_fixture','local_test','live_provider','hosted_test','user_observation','other','unknown'],true))throw new RuntimeException('Choose a valid planned-check method and scope.');});
-        self::engineeringList($bundle['findings'],8,static function($v):void{self::engineeringKeys($v,['kind','old_refs','new_refs','observation','consequence','uncertainty','proposed_action']);if(!in_array($v['kind'],['ai_concern','missing_context'],true))throw new RuntimeException('Model findings are concerns or missing context, not system authority.');self::engineeringRefs($v['old_refs']);self::engineeringRefs($v['new_refs']);foreach(['observation','consequence','uncertainty','proposed_action'] as $key)self::engineeringText($v[$key],1600);});
-        self::engineeringList($bundle['formality'],3,static function($v):void{self::engineeringKeys($v,['recommendation','control','benefit','burden','residual_exposure','revisit']);if(!in_array($v['recommendation'],['retain','increase','reduce'],true))throw new RuntimeException('Model formality changes remain recommendations.');foreach(['control','benefit','burden','residual_exposure','revisit'] as $key)self::engineeringText($v[$key],1600);});
+        self::engineeringList($bundle['checks'],8,static function($v)use($local,$focused):void{self::engineeringKeys($v,['local_id','title','promise_refs','observation','contradiction','method','configuration','scope','limitations']);$local($v['local_id']);self::engineeringRefs($v['promise_refs'],5);foreach(['title'=>160,'observation'=>1600,'contradiction'=>1600,'configuration'=>1000,'limitations'=>1600] as $key=>$max)self::engineeringText($v[$key],$max,$focused&&in_array($key,['configuration','limitations'],true));if(!in_array($v['method'],['test','analysis','inspection','demonstration'],true)||!in_array($v['scope'],['synthetic_fixture','local_test','live_provider','hosted_test','user_observation','other','unknown'],true))throw new RuntimeException('Choose a valid planned-check method and scope.');});
+        self::engineeringList($bundle['findings'],$scratch?2:8,static function($v):void{self::engineeringKeys($v,['kind','old_refs','new_refs','observation','consequence','uncertainty','proposed_action']);if(!in_array($v['kind'],['ai_concern','missing_context'],true))throw new RuntimeException('Model findings are concerns or missing context, not system authority.');self::engineeringRefs($v['old_refs']);self::engineeringRefs($v['new_refs']);foreach(['observation','consequence','uncertainty','proposed_action'] as $key)self::engineeringText($v[$key],1600);});
+        self::engineeringList($bundle['formality'],$scratch?1:3,static function($v):void{self::engineeringKeys($v,['recommendation','control','benefit','burden','residual_exposure','revisit']);if(!in_array($v['recommendation'],['retain','increase','reduce'],true))throw new RuntimeException('Model formality changes remain recommendations.');foreach(['control','benefit','burden','residual_exposure','revisit'] as $key)self::engineeringText($v[$key],1600);});
         if($operation==='formality'&&!$bundle['formality'])throw new RuntimeException('A formality review needs a concrete control recommendation.');
         if(strlen(self::engineeringJson($envelope))>10000)throw new RuntimeException('One Everyday proposal is too large for a bounded owner review.');return $envelope;
     }
@@ -228,12 +417,13 @@ trait EverydayEngineering
     }
     public function retainEverydayProposal(int $id,int $revision,string $operation,array $payload,int $requestId,string $contextHash,array $manifest): int
     {
-        $payload=self::validateEverydayEnvelope($payload,$operation);
         return $this->transaction(function()use($id,$revision,$operation,$payload,$requestId,$contextHash,$manifest):int{
             $project=$this->project($id);$profile=$this->engineeringProfile($id);
             if(!$this->rows("SELECT id FROM nasa_ai_requests WHERE id=? AND project_id=? AND revision=? AND action=? AND status='pending'",[$requestId,$id,$revision,$operation]))throw new RuntimeException('Everyday advice has no matching bounded provider request.');
             if((int)$project['revision']!==$revision||!hash_equals($contextHash,$this->everydayContextHash($id)))return 0;
-            $this->engineeringValidateReferences($id,$payload,$manifest);
+            $pathway = EverydayPathway::active($profile) ?? throw new RuntimeException('Choose an Everyday pathway before requesting advice.');
+            $payload = self::validateEverydayEnvelope($payload, $operation, $pathway);
+            $this->engineeringValidateReferences($id,$payload,$manifest,$pathway);
             return $this->engineeringAppendProposal($id,'EPROP-'.$requestId,0,$operation,$requestId,$revision,(int)$profile['version'],$contextHash,$manifest,$payload,'pending',[],'ai_proposal');
         });
     }
@@ -244,7 +434,7 @@ trait EverydayEngineering
     }
     public function editEverydayProposal(int $id,string $key,int $version,array $payload): int
     {
-        return $this->transaction(function()use($id,$key,$version,$payload):int{$proposal=$this->engineeringPending($id,$key,$version);$payload=self::validateEverydayEnvelope($payload,$proposal['operation']);$this->engineeringValidateReferences($id,$payload,$proposal['manifest']);return $this->engineeringAppendProposal($id,$key,$version,$proposal['operation'],(int)$proposal['request_id'],(int)$proposal['base_revision'],(int)$proposal['profile_version'],$proposal['context_hash'],$proposal['manifest'],$payload,'pending',[],'owner_edited');});
+        return $this->transaction(function()use($id,$key,$version,$payload):int{$proposal=$this->engineeringPending($id,$key,$version);$pathway=EverydayPathway::active($this->engineeringProfile($id))??throw new RuntimeException('Choose an Everyday pathway before editing advice.');$payload=self::validateEverydayEnvelope($payload,$proposal['operation'],$pathway);$this->engineeringValidateReferences($id,$payload,$proposal['manifest'],$pathway);return $this->engineeringAppendProposal($id,$key,$version,$proposal['operation'],(int)$proposal['request_id'],(int)$proposal['base_revision'],(int)$proposal['profile_version'],$proposal['context_hash'],$proposal['manifest'],$payload,'pending',[],'owner_edited');});
     }
     private function engineeringReference(int $id,string $ref,bool $historical=false): array
     {
@@ -259,7 +449,7 @@ trait EverydayEngineering
         $row=$historical?($this->rows('SELECT * FROM nasa_items WHERE project_id=? AND kind=? AND item_key=? AND version=?',[$id,$kind,$key,$version])[0]??null):$this->current($id,$kind,$key);
         if(!$row||(int)$row['version']!==$version||!$historical&&($row['status']==='removed'||$row['created_by']==='ai_draft'))throw new RuntimeException('A referenced planning version was deleted, changed or remains an unadopted legacy AI draft.');$row['data']=json_decode($row['data_json'],true,64,JSON_THROW_ON_ERROR);return ['kind'=>$kind,'key'=>$key,'version'=>$version,'row'=>$row,'ref'=>$ref];
     }
-    private function engineeringValidateReferences(int $id,array $envelope,array $manifest): void
+    private function engineeringValidateReferences(int $id,array $envelope,array $manifest,string $pathway): void
     {
         $allowed=[];foreach($manifest['records']??[] as $record)if(is_array($record)&&is_string($record['ref']??null))$allowed[$record['ref']]=$record;
         $locals=[];foreach(['objects','promises','risks','decisions','checks'] as $category)foreach($envelope['payload'][$category] as $row)$locals[$row['local_id']]=$category==='objects'?$row['kind']:['promises'=>'requirement','risks'=>'risk','decisions'=>'decision','checks'=>'check'][$category];
@@ -274,7 +464,7 @@ trait EverydayEngineering
         $detailedCycles=[];$newObjects=[];foreach($envelope['payload']['objects'] as $object)$newObjects['new:'.$object['local_id']]=$object;
         foreach($envelope['payload']['objects'] as $object)if($object['kind']==='pathway')foreach($object['details']['cycle_refs'] as $index=>$ref){$cycle=$newObjects[$ref]??null;if($cycle&&$index>0&&$cycle['details']['commitment_refs'])throw new RuntimeException('Later pathway cycles remain forecasts; detail commitments for the first chosen cycle only.');if($index===0)$detailedCycles[]=$cycle?$cycle['details']['commitment_refs']:($this->engineeringReference($id,$ref)['row']['payload']['commitment_refs']??[]);}
         if($envelope['payload']['objects']&&count(array_filter($envelope['payload']['objects'],static fn($o)=>$o['kind']==='pathway'))===0)foreach($envelope['payload']['objects'] as $object)if($object['kind']==='cycle')$detailedCycles[]=$object['details']['commitment_refs'];
-        if($detailedCycles){$members=array_merge(...$detailedCycles);if(!$members)throw new RuntimeException('A detailed cycle needs at least one explicit work commitment.');foreach($envelope['payload']['objects'] as $object)if($object['kind']==='commitment'&&!in_array('new:'.$object['local_id'],$members,true))throw new RuntimeException('Every proposed commitment must be visible in the detailed cycle rather than hidden elsewhere in the bundle.');}
+        if($detailedCycles){$members=array_merge(...$detailedCycles);if(!$members&&$pathway==='structured')throw new RuntimeException('A detailed cycle needs at least one explicit work commitment.');foreach($envelope['payload']['objects'] as $object)if($object['kind']==='commitment'&&!in_array('new:'.$object['local_id'],$members,true))throw new RuntimeException('Every proposed commitment must be visible in the detailed cycle rather than hidden elsewhere in the bundle.');}
         $graph=[];foreach($envelope['payload']['objects'] as $object)$graph['new:'.$object['local_id']]=$object['details']['dependency_refs']??[];foreach($envelope['payload']['objects'] as $object)if($object['kind']==='pathway')foreach($object['details']['dependencies'] as $dependency)$graph[$dependency['cycle_ref']]=array_values(array_unique(array_merge($graph[$dependency['cycle_ref']]??[],$dependency['depends_on'])));
         $visiting=[];$done=[];$visit=function(string $ref)use(&$visit,&$visiting,&$done,$graph):void{if(isset($done[$ref]))return;if(isset($visiting[$ref]))throw new RuntimeException('The proposal contains a circular dependency.');$visiting[$ref]=true;foreach($graph[$ref]??[] as $dependency)$visit($dependency);unset($visiting[$ref]);$done[$ref]=true;};foreach(array_keys($graph) as $ref)$visit($ref);
     }
@@ -322,26 +512,45 @@ trait EverydayEngineering
     {
         if(!in_array($decision,['adopt','reject'],true))throw new RuntimeException('Choose adopt or reject for the Everyday proposal.');
         return $this->transaction(function()use($id,$key,$version,$decision):array{
-            $proposal=$this->engineeringPending($id,$key,$version,$decision==='adopt');$envelope=self::validateEverydayEnvelope($proposal['payload'],$proposal['operation']);$saved=[];
+            $proposal=$this->engineeringPending($id,$key,$version,$decision==='adopt');$envelope=$proposal['payload'];$saved=[];
             if($decision==='adopt'){
-                if($this->engineeringProfile($id)['mode']!=='everyday')throw new RuntimeException('Choose Everyday work explicitly before adopting an Everyday cycle.');
-                $this->engineeringValidateReferences($id,$envelope,$proposal['manifest']);$this->engineeringPreserveCommitments($id,$envelope);$bundle=$envelope['payload'];$mapping=[];$numbers=[];$prepared=[];
+                $pathway = EverydayPathway::active($this->engineeringProfile($id)) ?? throw new RuntimeException('Choose an Everyday pathway before adopting advice.');
+                $envelope = self::validateEverydayEnvelope($envelope, $proposal['operation'], $pathway);
+                $this->engineeringValidateReferences($id,$envelope,$proposal['manifest'],$pathway);$this->engineeringPreserveCommitments($id,$envelope);$bundle=$envelope['payload'];$mapping=[];$numbers=[];$prepared=[];
                 foreach($bundle['objects'] as $object){$kind=$object['kind'];$objectKey=in_array($kind,['intent','agreement','pathway'],true)?['intent'=>'INT-001','agreement'=>'AGR-001','pathway'=>'PATH-001'][$kind]:$this->engineeringNextKey($id,$kind,$numbers);$old=$this->engineeringObject($id,$objectKey);$expected=(int)($old['version']??0);$mapping[$object['local_id']]=['kind'=>$kind,'key'=>$objectKey,'version'=>$expected+1,'ref'=>$kind.':'.$objectKey.':v'.($expected+1)];$prepared[]=['category'=>'object','source'=>$object,'key'=>$objectKey,'expected'=>$expected];}
                 foreach(['promises'=>'requirement','risks'=>'risk','decisions'=>'decision'] as $category=>$kind)foreach($bundle[$category] as $record){
-                    $existing=null;if($kind==='requirement')foreach($this->items($id) as $item)if($item['kind']==='requirement'&&$item['created_by']!=='ai_draft'&&($item['data']['configuration_required']??false)===true&&trim($item['content'])===trim($record['statement'])&&($item['data']['source']??'')===trim($record['source'])&&($item['data']['method']??'')===$record['method']&&($item['data']['required_scope']??'unknown')===$record['required_scope']){$existing=$item;break;}
+                    $existing=null;if($kind==='requirement')foreach($this->items($id) as $item)if($item['kind']==='requirement'&&$item['created_by']!=='ai_draft'&&($pathway==='structured'?($item['data']['configuration_required']??false)===true:($item['data']['formality']??null)==='focused')&&trim($item['content'])===trim($record['statement'])&&($item['data']['source']??'')===trim($record['source'])&&($item['data']['method']??'')===$record['method']&&($item['data']['required_scope']??'unknown')===$record['required_scope']){$existing=$item;break;}
                     $recordKey=$existing?$existing['item_key']:$this->engineeringNextKey($id,$kind,$numbers);$recordVersion=$existing?(int)$existing['version']:1;$mapping[$record['local_id']]=['kind'=>$kind,'key'=>$recordKey,'version'=>$recordVersion,'ref'=>$kind.':'.$recordKey.':v'.$recordVersion];
                     if($existing)continue;
                     $status=['requirement'=>'unverified','risk'=>'open','decision'=>'proposed'][$kind];$content=$kind==='requirement'?$record['statement']:($kind==='risk'?$record['condition']:$record['rationale']);
-                    $data=match($kind){'requirement'=>['source'=>$record['source'],'method'=>$record['method'],'evidence'=>'','required_scope'=>$record['required_scope'],'configuration_required'=>true], 'risk'=>['owner'=>$record['owner'],'mitigation'=>$record['response'],'requirement'=>'','artifact'=>'','rating_status'=>'not_assessed','likelihood'=>null,'consequence'=>null,'residual_likelihood'=>null,'residual_consequence'=>null], 'decision'=>['alternatives'=>$record['alternatives'],'revisit'=>$record['revisit']]};
-                    $data=$this->validateRecord($id,$kind,$record['title'],$content,$data,$status);if($kind==='risk')$data+=['category'=>$record['category'],'exposure'=>$record['exposure'],'response_state'=>'proposed_not_observed'];if($kind==='requirement')$data+=['required_scope'=>$record['required_scope'],'configuration_required'=>true];
+                    $data=match($kind){'requirement'=>['source'=>$record['source'],'method'=>$record['method'],'evidence'=>'','required_scope'=>$record['required_scope'],'configuration_required'=>$pathway==='structured','formality'=>$pathway], 'risk'=>['owner'=>$record['owner'],'mitigation'=>$record['response'],'requirement'=>'','artifact'=>'','rating_status'=>'not_assessed','likelihood'=>null,'consequence'=>null,'residual_likelihood'=>null,'residual_consequence'=>null], 'decision'=>['alternatives'=>$record['alternatives'],'revisit'=>$record['revisit']]};
+                    $data=$this->validateRecord($id,$kind,$record['title'],$content,$data,$status);if($kind==='risk')$data+=['category'=>$record['category'],'exposure'=>$record['exposure'],'response_state'=>'proposed_not_observed'];
                     $prepared[]=['category'=>'item','kind'=>$kind,'key'=>$recordKey,'title'=>$record['title'],'content'=>$content,'status'=>$status,'data'=>$data];
                 }
                 foreach($bundle['checks'] as $check){$checkKey=$this->engineeringNextKey($id,'check',$numbers);$mapping[$check['local_id']]=['kind'=>'check','key'=>$checkKey,'version'=>1,'ref'=>'check:'.$checkKey.':v1'];}
-                $pathDependencies=[];foreach($bundle['objects'] as $route)if($route['kind']==='pathway')foreach($route['details']['dependencies'] as $dependency){$resolved=$this->engineeringResolveLocals($dependency,$mapping);$pathDependencies[$resolved['cycle_ref']]=array_values(array_unique(array_merge($pathDependencies[$resolved['cycle_ref']]??[],$resolved['depends_on'])));}
+                $pathDependencies=[];$forecasts=[];
+                foreach($bundle['objects'] as $route)if($route['kind']==='pathway'){
+                    $forecasts=array_slice($route['details']['cycle_refs'],1);
+                    foreach($route['details']['dependencies'] as $dependency){$resolved=$this->engineeringResolveLocals($dependency,$mapping);$pathDependencies[$resolved['cycle_ref']]=array_values(array_unique(array_merge($pathDependencies[$resolved['cycle_ref']]??[],$resolved['depends_on'])));}
+                }
                 $origin=['proposal_key'=>$key,'proposal_version'=>$version,'request_id'=>(int)$proposal['request_id'],'context_hash'=>$proposal['context_hash'],'knowledge_version'=>NasaKnowledge::VERSION];
                 // All dependencies and shared records have been validated before the first append.
                 foreach($prepared as $member)if($member['category']==='item'){$data=$member['data']+['everyday_proposal'=>$origin];$row=$this->append($id,$member['kind'],$member['key'],$member['title'],$member['content'],$member['status'],$data,'owner_adopted_everyday',0);$saved[]=['kind'=>$member['kind'],'key'=>$member['key'],'version'=>1,'id'=>$row];}
-                foreach($prepared as $member)if($member['category']==='object'){$object=$member['source'];$payload=$this->engineeringResolveLocals($object['details'],$mapping);if($object['kind']==='cycle')$payload['dependency_refs']=array_values(array_unique(array_merge($payload['dependency_refs'],$pathDependencies[$mapping[$object['local_id']]['ref']]??[])));$payload['record_refs']=$this->engineeringResolveLocals($object['record_refs'],$mapping);$payload['principle_applications']=[];foreach($object['principle_ids'] as $principle)$payload['principle_applications'][]=['principle_id'=>$principle,'reference'=>self::everydayPrinciples()[$principle],'knowledge_version'=>NasaKnowledge::VERSION,'application'=>$object['content']];$state=in_array($object['kind'],['cycle','commitment'],true)?'planned':'adopted';$row=$this->engineeringAppendObject($id,$member['key'],$object['kind'],$object['title'],$object['content'],$state,$payload,$origin,'owner_adopted_everyday',$member['expected']);$saved[]=['kind'=>$object['kind'],'key'=>$member['key'],'version'=>$member['expected']+1,'id'=>$row];}
+                foreach($prepared as $member)if($member['category']==='object'){
+                    $object=$member['source'];$payload=$this->engineeringResolveLocals($object['details'],$mapping);
+                    if($object['kind']==='cycle'){
+                        $payload['dependency_refs']=array_values(array_unique(array_merge($payload['dependency_refs'],$pathDependencies[$mapping[$object['local_id']]['ref']]??[])));
+                        $payload['formality']=$pathway;
+                        if($pathway==='focused')$payload['forecast']=in_array('new:'.$object['local_id'],$forecasts,true);
+                    }
+                    if($object['kind']==='commitment')$payload['formality']=$pathway;
+                    if($object['kind']==='intent'){
+                        $payload['pathway']=$pathway;
+                        $payload['tags']=$this->engineeringObject($id,$member['key'])['payload']['tags']??[];
+                    }
+                    $payload['record_refs']=$this->engineeringResolveLocals($object['record_refs'],$mapping);$payload['principle_applications']=[];foreach($object['principle_ids'] as $principle)$payload['principle_applications'][]=['principle_id'=>$principle,'reference'=>self::everydayPrinciples()[$principle],'knowledge_version'=>NasaKnowledge::VERSION,'application'=>$object['content']];
+                    $state=in_array($object['kind'],['cycle','commitment'],true)?'planned':'adopted';$row=$this->engineeringAppendObject($id,$member['key'],$object['kind'],$object['title'],$object['content'],$state,$payload,$origin,'owner_adopted_everyday',$member['expected']);$saved[]=['kind'=>$object['kind'],'key'=>$member['key'],'version'=>$member['expected']+1,'id'=>$row];
+                }
                 $objects=$this->engineeringState($id);$anchor=$objects['groups']['cycle']?end($objects['groups']['cycle'])['ref']:($objects['groups']['intent'][0]['ref']??null);
                 foreach($bundle['checks'] as $check){$descriptor=$mapping[$check['local_id']];$payload=$this->engineeringResolveLocals($check,$mapping);$payload['planned_only']=true;$target=$payload['promise_refs'][0]??($objects['groups']['intent'][0]['ref']??null);if(!$anchor||!$target)throw new RuntimeException('A planned check needs an adopted intent or cycle.');$reference=$this->engineeringReference($id,$target);$payload['subject_hash']=self::engineeringReferenceHash($reference);$this->execute('INSERT INTO engineering_link_versions(project_id,link_key,version,from_ref,to_ref,relation,status,payload_json,created_by,created_at)VALUES(?,?,1,?,?,?,?,?,?,?)',[$id,$descriptor['key'],$anchor,$target,'planned_check','active',self::engineeringJson($payload),'owner_adopted_everyday',time()]);$saved[]=['kind'=>'check','key'=>$descriptor['key'],'version'=>1];}
                 foreach($prepared as $member)if($member['category']==='object'){$object=$member['source'];$from=$mapping[$object['local_id']]['ref'];$payload=$this->engineeringResolveLocals($object['details'],$mapping);$refs=['record_refs'=>$this->engineeringResolveLocals($object['record_refs'],$mapping)]+$payload;foreach(['record_refs'=>'trace','cycle_refs'=>'contains','commitment_refs'=>'contains','promise_refs'=>'fulfills','risk_refs'=>'addresses','decision_refs'=>'considers','check_refs'=>'planned_check_reference','dependency_refs'=>'depends_on'] as $field=>$relation)foreach($refs[$field]??[] as $to)$this->engineeringAppendLink($id,$from,$to,$relation,['proposal'=>$origin]);}
@@ -350,13 +559,43 @@ trait EverydayEngineering
             $this->engineeringAppendProposal($id,$key,$version,$proposal['operation'],(int)$proposal['request_id'],(int)$proposal['base_revision'],(int)$proposal['profile_version'],$proposal['context_hash'],$proposal['manifest'],$envelope,$decision==='adopt'?'adopted':'rejected',['records'=>$saved,'effect'=>'Planning only; cycles remain unstarted and verification/acceptance authority is unchanged.'],'owner');return $saved;
         });
     }
-    public function saveEverydayObject(int $id,string $key,int $version,string $title,string $content,int $revision): void
+    public function saveEverydayObject(int $id,string $key,int $version,string $title,string $content,int $revision,?string $tags=null): void
     {
-        $title=self::text($title,160);$content=self::text($content,5000);
-        $this->transaction(function()use($id,$key,$version,$title,$content,$revision):void{
-            if((int)$this->project($id)['revision']!==$revision)throw new RuntimeException('Project changed. Refresh before correcting the operating agreement.');$object=$this->engineeringObject($id,$key);if(!$object||(int)$object['version']!==$version||!in_array($object['kind'],['intent','agreement'],true))throw new RuntimeException('Only the current intent or working agreement can be corrected with this form.');
-            $payload=$object['payload'];if($object['kind']==='intent'){$payload['problem']=$content;$payload['outcome']=$content;}else $payload['owner_correction']=$content;
-            $this->engineeringAppendObject($id,$key,$object['kind'],$title,$content,'adopted',$payload,['source'=>'owner_correction','prior_ref'=>$object['ref']],'owner',$version);$this->bump($id);
+        $content = self::text($content, $key==='AGR-001'?3000:5000);
+        $tags = $tags === null ? null : self::engineeringTags($tags);
+        $this->transaction(function()use($id,$key,$version,$title,$content,$revision,$tags):void{
+            $pathway=EverydayPathway::active($this->engineeringProfile($id));
+            if((int)$this->project($id)['revision']!==$revision||$pathway===null)throw new RuntimeException('Refresh the Everyday workspace before saving an operating record.');
+            $object=$this->engineeringObject($id,$key);
+            if(!$object&&$key==='AGR-001'&&$pathway==='structured'&&$version===0){
+                $this->engineeringAppendObject($id,$key,'agreement','Working agreement',$content,'adopted',[],['source'=>'owner_agreement'],'owner',0);
+            }else{
+                if(!$object||(int)$object['version']!==$version||!in_array($object['kind'],['intent','agreement'],true))throw new RuntimeException('Choose the current intent or working agreement.');
+                $payload=$object['payload'];$title=self::text($title,160,true)?:$object['title'];
+                if($object['kind']==='intent'){
+                    $payload['pathway']=$pathway;
+                    if($tags!==null)$payload['tags']=$tags;
+                    if($pathway!=='scratch'||array_key_exists('outcome',$payload)){$payload['problem']=$content;$payload['outcome']=$content;}
+                }else $payload['owner_correction']=$content;
+                $this->engineeringAppendObject($id,$key,$object['kind'],$title,$content,'adopted',$payload,['source'=>'owner_correction','prior_ref'=>$object['ref']],'owner',$version);
+            }
+            $this->bump($id);
+        });
+    }
+
+    public function createFocusedCycle(int $id, string $title, string $outcome, int $revision): void
+    {
+        $title = self::text($title, 160);
+        $outcome = self::text($outcome, 1600);
+        $this->transaction(function () use ($id, $title, $outcome, $revision): void {
+            if ((int)$this->project($id)['revision'] !== $revision || EverydayPathway::active($this->engineeringProfile($id)) !== 'focused') {
+                throw new RuntimeException('Refresh the Focused workspace before adding a cycle.');
+            }
+            $numbers = [];
+            $key = $this->engineeringNextKey($id, 'cycle', $numbers);
+            $this->engineeringAppendObject($id, $key, 'cycle', $title, $outcome, 'planned',
+                ['outcome'=>$outcome,'formality'=>'focused','forecast'=>false], ['source'=>'owner_planned_cycle'], 'owner', 0);
+            $this->bump($id);
         });
     }
     private function engineeringCurrentReference(int $id,string $ref): array
@@ -390,16 +629,17 @@ trait EverydayEngineering
     private function engineeringConfiguration(int $id,array $cycle,?string $configurationRef): array
     {
         $project=$this->project($id);$state=$this->engineeringState($id);$objects=[];foreach($state['objects'] as $object)$objects[]=['ref'=>$object['ref'],'kind'=>$object['kind'],'title'=>$object['title'],'state'=>$object['state'],'content'=>$object['content'],'details'=>$object['payload']];$items=[];foreach($this->items($id) as $item)$items[]=['ref'=>$item['kind'].':'.$item['item_key'].':v'.$item['version'],'kind'=>$item['kind'],'title'=>$item['title'],'content'=>$item['content'],'data'=>$item['data'],'state'=>$item['status']];
-        $sha=getenv('AICONTROL_INSTALLED_SHA');return ['format'=>'AIcontrol cycle commitment configuration v1','project_id'=>$id,'project_revision'=>(int)$project['revision'],'profile'=>array_intersect_key($state['profile'],array_flip(['version','mode','reason','exposure','revisit'])),'cycle_ref'=>$cycle['ref'],'objects'=>$objects,'planning_records'=>$items,'links'=>$state['links'],'project_code_ref'=>$configurationRef,'control_panel_sha'=>is_string($sha)&&preg_match('/^[a-f0-9]{40}$/D',$sha)?$sha:null,'research_sha256'=>$this->researchState($id)['sha256'],'evidence_refs'=>array_map(static fn($link)=>['ref'=>'evidence:'.$link['link_key'].':v'.$link['version'],'subject_hash'=>$link['subject_hash'],'source_sha256'=>$link['source_sha256'],'owner_reviewed'=>(bool)$link['reviewed']],$this->provenance($id)),'scope'=>'Saved exact configuration; this is not a formal baseline, execution result or verification.'];
+        $sha=getenv('AICONTROL_INSTALLED_SHA');return ['format'=>'AIcontrol cycle commitment configuration v1','project_id'=>$id,'project_revision'=>(int)$project['revision'],'profile'=>self::engineeringProfileContext($state['profile']),'cycle_ref'=>$cycle['ref'],'objects'=>$objects,'planning_records'=>$items,'links'=>$state['links'],'project_code_ref'=>$configurationRef,'control_panel_sha'=>is_string($sha)&&preg_match('/^[a-f0-9]{40}$/D',$sha)?$sha:null,'research_sha256'=>$this->researchState($id)['sha256'],'evidence_refs'=>array_map(static fn($link)=>['ref'=>'evidence:'.$link['link_key'].':v'.$link['version'],'subject_hash'=>$link['subject_hash'],'source_sha256'=>$link['source_sha256'],'owner_reviewed'=>(bool)$link['reviewed']],$this->provenance($id)),'scope'=>'Saved exact configuration; this is not a formal baseline, execution result or verification.'];
     }
     public function transitionCycle(int $id,string $key,int $version,string $transition,string $reason,array $dispositions,int $revision,?string $configurationRef=null): array
     {
         if(!in_array($transition,['start','review','pause','replan','close','close_incomplete'],true))throw new RuntimeException('Choose an explicit cycle action.');$reason=self::text($reason,2000);$configurationRef=$configurationRef===null||$configurationRef===''?null:self::text($configurationRef,1000);
         return $this->transaction(function()use($id,$key,$version,$transition,$reason,$dispositions,$revision,$configurationRef):array{
             if((int)$this->project($id)['revision']!==$revision)throw new RuntimeException('Project changed. Refresh the cycle before choosing its next state.');$cycle=$this->engineeringObject($id,$key);if(!$cycle||$cycle['kind']!=='cycle'||(int)$cycle['version']!==$version)throw new RuntimeException('Choose the current cycle version.');
-            $allowed=['start'=>['planned','paused'],'review'=>['active'],'pause'=>['active','in_review'],'replan'=>['planned','active','in_review','paused'],'close'=>['in_review'],'close_incomplete'=>['planned','active','in_review','paused']];if(!in_array($cycle['state'],$allowed[$transition],true))throw new RuntimeException('That transition is not available from the recorded cycle state.');
+            $closeFrom=($cycle['payload']['formality']??null)==='focused'?['active','in_review']:['in_review'];
+            $allowed=['start'=>['planned','paused'],'review'=>['active'],'pause'=>['active','in_review'],'replan'=>['planned','active','in_review','paused'],'close'=>$closeFrom,'close_incomplete'=>['planned','active','in_review','paused']];if(!in_array($cycle['state'],$allowed[$transition],true))throw new RuntimeException('That transition is not available from the recorded cycle state.');
             if($transition==='start'){
-                if(!($cycle['payload']['commitment_refs']??[]))throw new RuntimeException('This cycle is still a forecast. Adopt a detailed cycle with explicit commitments before starting work.');
+                if(EverydayPathway::isForecast($cycle))throw new RuntimeException('This cycle is still a forecast. Adopt a detailed cycle before starting work.');
                 foreach($this->engineeringState($id)['groups']['cycle'] as $other)if($other['key']!==$key&&in_array($other['state'],['active','in_review'],true))throw new RuntimeException('Pause or close the current active cycle before starting another.');
                 foreach($cycle['payload']['commitment_refs']??[] as $ref){$commitment=$this->engineeringCurrentReference($id,$ref);if($commitment['kind']!=='commitment'||in_array($commitment['row']['state'],['removed','superseded','deferred'],true))throw new RuntimeException('A cycle commitment was deliberately deferred, superseded or removed. Adopt an explicit revised cycle before starting it.');}
                 $required=$cycle['payload']['dependency_refs']??[];foreach($this->engineeringState($id)['groups']['pathway'] as $route)foreach($route['payload']['dependencies']??[] as $dependency)if((explode(':',$dependency['cycle_ref'])[1]??'')===$key)$required=array_merge($required,$dependency['depends_on']);foreach(array_unique($required) as $ref){$dependency=$this->engineeringCurrentReference($id,$ref);if($dependency['kind']!=='cycle'||$dependency['row']['state']!=='closed')throw new RuntimeException('A recorded prerequisite cycle is not closed. Replan explicitly if that dependency should change.');}
@@ -414,14 +654,57 @@ trait EverydayEngineering
     }
     public function reportCommitment(int $id,string $key,int $version,string $state,string $source,string $scope,string $observation,string $limitations,int $revision,?string $configurationRef=null): int
     {
-        if(!in_array($state,['reported_in_progress','reported_complete','blocked','deferred'],true)||!in_array($scope,['fixture','local','live_provider','hosted','manual','unknown'],true))throw new RuntimeException('Choose a reported work state and honest observation scope.');$source=self::text($source,1000);$observation=self::text($observation,6000);$limitations=self::text($limitations,3000);$configurationRef=$configurationRef===null||$configurationRef===''?null:self::text($configurationRef,1000);
+        if(!in_array($state,['reported_in_progress','reported_complete','blocked','deferred'],true)||!in_array($scope,['fixture','local','live_provider','hosted','manual','unknown'],true))throw new RuntimeException('Choose a reported work state and honest observation scope.');$observation=self::text($observation,6000);$configurationRef=$configurationRef===null||$configurationRef===''?null:self::text($configurationRef,1000);
         return $this->transaction(function()use($id,$key,$version,$state,$source,$scope,$observation,$limitations,$revision,$configurationRef):int{
             if((int)$this->project($id)['revision']!==$revision)throw new RuntimeException('Project changed. Refresh before recording an observation.');$commitment=$this->engineeringObject($id,$key);if(!$commitment||$commitment['kind']!=='commitment'||(int)$commitment['version']!==$version||in_array($commitment['state'],['superseded','removed'],true))throw new RuntimeException('Choose a current commitment for this owner report.');
+            $focused=($commitment['payload']['formality']??null)==='focused';
+            $source=self::text($source,1000,$focused)?:'Owner observation';$limitations=self::text($limitations,3000,$focused);
             $expected=[];foreach($commitment['payload']['promise_refs']??[] as $ref){$reference=$this->engineeringReference($id,$ref,true);$expected[]=['ref'=>$ref,'statement'=>$reference['row']['content'],'method'=>$reference['row']['data']['method'],'required_scope'=>$reference['row']['data']['required_scope']??'unknown'];}
-            $number=(int)$this->rows('SELECT COUNT(DISTINCT result_key) AS n FROM engineering_result_versions WHERE project_id=?',[$id])[0]['n']+1;$resultKey='RES-'.str_pad((string)$number,3,'0',STR_PAD_LEFT);$snapshot=['commitment_ref'=>$commitment['ref'],'expected_behaviour'=>$expected,'project_code_ref'=>$configurationRef,'scope'=>$scope,'owner_state'=>'not_reviewed','supports'=>'Owner-reported observation only; capture and review compatible evidence separately.','limitations'=>$limitations,'remaining'=>'Review the result and recorded assumptions; verification stays unchanged.'];
-            $this->execute('INSERT INTO engineering_result_versions(project_id,result_key,version,commitment_key,commitment_version,work_state,origin,source,scope,observation,limitations,configuration_ref,snapshot_json,created_by,created_at)VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)',[$id,$resultKey,$key,$version,$state,'owner_reported',$source,$scope,$observation,$limitations,$configurationRef,self::engineeringJson($snapshot),'owner',time()]);$result=(int)$this->db->lastInsertId();
+            $snapshot=['commitment_ref'=>$commitment['ref'],'expected_behaviour'=>$expected,'project_code_ref'=>$configurationRef,'scope'=>$scope,'owner_state'=>'not_reviewed','supports'=>'Owner-reported observation only; capture and review compatible evidence separately.','limitations'=>$limitations,'remaining'=>'Review the result and recorded assumptions; verification stays unchanged.'];
+            [$result,$resultKey]=$this->engineeringAppendResult($id,$key,$version,$state,$source,$scope,$observation,$limitations,$configurationRef,$snapshot);
             $payload=$commitment['payload'];$payload['last_work_report']=['ref'=>'result:'.$resultKey.':v1','origin'=>'owner_reported','scope'=>$scope];$this->engineeringAppendObject($id,$key,'commitment',$commitment['title'],$commitment['content'],$state,$payload,['source'=>'owner_work_report','result_ref'=>'result:'.$resultKey.':v1'],'owner',$version);$this->bump($id);return $result;
         });
+    }
+
+    private function engineeringAppendResult(int $id,string $commitmentKey,int $version,string $state,string $source,string $scope,string $observation,string $limitations,?string $configurationRef,array $snapshot): array
+    {
+        $number=(int)$this->rows('SELECT COUNT(DISTINCT result_key) AS n FROM engineering_result_versions WHERE project_id=?',[$id])[0]['n']+1;
+        $key='RES-'.str_pad((string)$number,3,'0',STR_PAD_LEFT);
+        $this->execute('INSERT INTO engineering_result_versions(project_id,result_key,version,commitment_key,commitment_version,work_state,origin,source,scope,observation,limitations,configuration_ref,snapshot_json,created_by,created_at)VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [$id,$key,$commitmentKey,$version,$state,'owner_reported',$source,$scope,$observation,$limitations,$configurationRef,self::engineeringJson($snapshot),'owner',time()]);
+        return [(int)$this->db->lastInsertId(),$key];
+    }
+
+    public function recordIntentResult(int $id,int $version,int $revision,string $state,string $observation): void
+    {
+        if (!in_array($state, ['observation','result','owner_marked_done'], true)) throw new RuntimeException('Choose an observation, result or owner completion.');
+        $done=$state==='owner_marked_done';
+        $observation=self::text($observation,3000,$done);
+        $this->transaction(function () use ($id,$version,$revision,$state,$observation,$done): void {
+            $pathway=EverydayPathway::active($this->engineeringProfile($id));
+            $intent=$this->engineeringObject($id,'INT-001');
+            if ((int)$this->project($id)['revision']!==$revision||!$intent||(int)$intent['version']!==$version||!in_array($pathway,['scratch','focused'],true)||$done&&$pathway!=='scratch') {
+                throw new RuntimeException('Refresh the intent and check the actions available for its pathway.');
+            }
+            if ($done && $this->rows("SELECT 1 FROM engineering_result_versions WHERE project_id=? AND work_state='owner_marked_done' AND json_extract(snapshot_json,'$.intent_ref')=? LIMIT 1", [$id,$intent['ref']])) {
+                return;
+            }
+            $this->engineeringAppendResult($id,'',0,$state,'Owner','unknown',$observation,'',null,
+                ['intent_ref'=>$intent['ref'],'pathway'=>$pathway,'scope'=>'unknown','owner_state'=>$state]);
+            $this->bump($id);
+        });
+    }
+
+    private static function engineeringCurrentCycle(array $state): ?array
+    {
+        if ($state['active_cycle']) return $state['active_cycle'];
+        $first = null;
+        foreach ($state['groups']['cycle'] as $cycle) {
+            if ($cycle['state'] !== 'planned') continue;
+            if (!EverydayPathway::isForecast($cycle)) return $cycle;
+            $first ??= $cycle;
+        }
+        return $first;
     }
     public function engineeringWorkspace(int $id): array
     {
@@ -429,9 +712,11 @@ trait EverydayEngineering
         foreach($rows as $row){$row=$this->engineeringDecodeProposal($row);$row['fresh']=hash_equals($row['context_hash'],$hash)&&(int)$row['base_revision']===(int)$this->project($id)['revision'];$proposals[]=$row;}
         $mismatches=[];foreach($state['links'] as $link){if($link['status']!=='active')continue;try{$current=$this->engineeringCurrentReference($id,$link['to_ref']);if(isset($link['payload']['subject_hash'])&&!hash_equals($link['payload']['subject_hash'],self::engineeringReferenceHash($current)))$mismatches[]=['kind'=>'system_mismatch','link_key'=>$link['link_key'],'old_ref'=>$link['to_ref'],'current_ref'=>$current['ref'],'observation'=>'The referenced subject changed semantically.','consequence'=>'Revisit the affected commitment or planned check; prior records remain retained.'];}catch(RuntimeException){$mismatches[]=['kind'=>'system_mismatch','link_key'=>$link['link_key'],'old_ref'=>$link['to_ref'],'current_ref'=>null,'observation'=>'The saved reference is missing or unavailable.','consequence'=>'Resolve the reference before relying on this commitment.'];}}
         $working=[];$linked=[];foreach($state['links'] as $link)if(!($link['payload']['analysis_only']??false))$linked[$link['to_ref']]=true;foreach($this->items($id) as $item)if($item['created_by']!=='ai_draft'||isset($linked[$item['kind'].':'.$item['item_key'].':v'.$item['version']]))$working[]=$item;
-        $current=$state['active_cycle'];if(!$current)foreach($state['groups']['cycle'] as $cycle)if($cycle['state']==='planned'&&($cycle['payload']['commitment_refs']??[])){$current=$cycle;break;}if(!$current)foreach($state['groups']['cycle'] as $cycle)if($cycle['state']==='planned'){$current=$cycle;break;}$obligations=[];if($current)try{$obligations=$this->engineeringCycleObligations($id,$current['key']);}catch(RuntimeException $error){$mismatches[]=['kind'=>'system_mismatch','observation'=>$error->getMessage(),'consequence'=>'Review missing cycle references.'];}
+        $current=self::engineeringCurrentCycle($state);$obligations=[];if($current)try{$obligations=$this->engineeringCycleObligations($id,$current['key']);}catch(RuntimeException $error){$mismatches[]=['kind'=>'system_mismatch','observation'=>$error->getMessage(),'consequence'=>'Review missing cycle references.'];}
         $history=array_map(fn($row)=>$this->engineeringDecodeObject($row),$this->rows('SELECT * FROM engineering_object_versions WHERE project_id=? ORDER BY id DESC',[$id]));$proposalHistory=array_map(fn($row)=>$this->engineeringDecodeProposal($row),$this->rows('SELECT * FROM engineering_proposal_versions WHERE project_id=? ORDER BY id DESC',[$id]));
         $state['cycle_events']=$this->rows('SELECT * FROM engineering_cycle_events WHERE project_id=? ORDER BY id DESC',[$id]);$resultHistory=$this->rows('SELECT * FROM engineering_result_versions WHERE project_id=? ORDER BY id DESC',[$id]);foreach($resultHistory as &$report)$report['snapshot']=json_decode($report['snapshot_json'],true,64,JSON_THROW_ON_ERROR);unset($report);
-        return $state+['proposals'=>$proposals,'current_cycle'=>$current,'system_mismatches'=>$mismatches,'cycle_obligations'=>$obligations,'working_items'=>$working,'history'=>$history,'proposal_history'=>$proposalHistory,'result_history'=>$resultHistory,'profile_history'=>$this->rows('SELECT * FROM engineering_profile_versions WHERE project_id=? ORDER BY version DESC',[$id])];
+        $intentRef=$state['groups']['intent'][0]['ref']??null;
+        $intentDone=$intentRef!==null&&(bool)array_filter($state['results'],static fn($result)=>$result['work_state']==='owner_marked_done'&&($result['snapshot']['intent_ref']??null)===$intentRef);
+        return $state+['intent_marked_done'=>$intentDone,'proposals'=>$proposals,'current_cycle'=>$current,'system_mismatches'=>$mismatches,'cycle_obligations'=>$obligations,'working_items'=>$working,'history'=>$history,'proposal_history'=>$proposalHistory,'result_history'=>$resultHistory,'profile_history'=>$this->rows('SELECT * FROM engineering_profile_versions WHERE project_id=? ORDER BY version DESC',[$id])];
     }
 }

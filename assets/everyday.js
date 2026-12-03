@@ -17,7 +17,9 @@
   tab.addEventListener('keydown',event=>{const next=event.key==='ArrowRight'?(index+1)%tabs.length:event.key==='ArrowLeft'?(index+tabs.length-1)%tabs.length:event.key==='Home'?0:event.key==='End'?tabs.length-1:null;if(next!==null){event.preventDefault();open(tabs[next].dataset.everydayTab,true);history.replaceState(null,'','#everyday-'+tabs[next].dataset.everydayTab);}});
  }
  for(const link of root.querySelectorAll('[data-everyday-open]'))link.addEventListener('click',event=>{event.preventDefault();open(link.dataset.everydayOpen,true);history.replaceState(null,'','#everyday-'+link.dataset.everydayOpen);});
- const initial=location.hash.startsWith('#everyday-')?location.hash.slice(10):'pathway';open(panels.some(p=>p.dataset.everydayPanel===initial)?initial:'pathway');
+ const first=tabs[0]?.dataset.everydayTab;
+ const initial=location.hash.startsWith('#everyday-')?location.hash.slice(10):first;
+ open(panels.some(p=>p.dataset.everydayPanel===initial)?initial:first);
  let submitting=false;
  root.addEventListener('submit',event=>{
   const form=event.target;if(!form.matches('[data-everyday-form]')||form.elements.action.value==='nasa_export')return;

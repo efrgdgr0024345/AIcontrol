@@ -11,7 +11,7 @@ function everydayProviderFixture(): array
 {
     [$dir,$engine,$research,$db]=fixture(true);$panel=new AIcontrol\PanelStore($dir.'/panel.sqlite',true);
     $panel->createProject('Everyday provider fixture','Make interrupted project work recoverable for its owner.');$panel->createProject('Unselected source','PRIVATE-OTHER-EVERYDAY-PROVIDER');
-    $store=new NasaStore($dir);$id=$store->start('project',1);if($store->engineeringProfile($id)['mode']!=='everyday')$store->startEveryday($id,(int)$store->project($id)['revision']);
+    $store=new NasaStore($dir);$id=$store->startEverydayForSource('project',1,'structured');
     return [$dir,$store,$id,$engine,$db];
 }
 function everydayProviderResult(string $operation,array $context): array

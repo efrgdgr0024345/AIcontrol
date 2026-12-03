@@ -1,15 +1,33 @@
 # Everyday engineering beside NASA Managed
 
-Engineering defaults to **Everyday work** for a new workspace: intent, a short
-pathway, manageable cycles, promises, uncertainty, observations and decisions.
-Existing NASA workspaces retain **NASA Managed**, including phase/artifact gates,
-reviewed baselines, tailoring and evidence history. An owner can change mode with
-reason, remaining exposure and a revisit trigger; no phase or old record is reset.
+An owner chooses a pathway before saving the first intent. **Focused** is the
+selected starting option for new Everyday workspaces. The owner confirms it by
+saving the intent. The optional suggestion uses saved context and leaves the
+selection to the owner.
 
-The primary rhythm is: review intent → request a proposed pathway/cycle → inspect
-and edit the change set → adopt planning → explicitly start → record observations
-and evidence → review/replan/close. Adopting planning does not start work, verify
-a promise, accept risk or record an owner-decided trade-off.
+| Pathway | How the owner works |
+| --- | --- |
+| Scratch | Save an intent and optional tags. Add observations or results as short notes. Marking an intent done records owner completion for that version. |
+| Focused | Record promises and observations. Plan a cycle manually or ask for a short pathway of one to three cycles. Confirm a promise with an actual observation and its source. Scope and configuration can remain unknown where the promise permits it. |
+| Structured | Use a working agreement, multi-cycle planning, scoped promises, separate owner evidence review, and exact expected and tested configuration for new promises. |
+
+**NASA Managed** remains a separate mode with phase gates, artifacts, reviewed
+baselines and tailoring. Moving to it uses the existing owner mode decision
+with a reason, remaining exposure and a revisit trigger.
+
+Promotion preserves earlier records and opens a checklist for the new pathway.
+Missing agreement, scope, configuration and evidence stay unrecorded until the
+owner supplies them. Lowering a pathway requires an owner reason and is blocked
+by high or unassessed open risks. Moving to Scratch also checks for unverified
+promises with a required configuration. Earlier promises and cycles retain
+their recorded rules. History and the project JSON show the decision, reason
+and timestamp. Saved advice based on an earlier profile stays available for
+inspection or rejection.
+
+The database upgrade appends a migration profile for existing Everyday
+workspaces. Projects with saved cycles, a route, commitments, adopted formal
+records or a baseline move to Structured. Intent-only work moves to Focused.
+Existing NASA Managed projects continue in their saved mode.
 
 Five views keep the result understandable: Pathway, Current cycle, Results,
 Why this?, History. The “Why” view retains exact project references, a concise
@@ -24,9 +42,11 @@ pathway/cycle/commitment objects, links, pending proposals, cycle configurations
 and owner-reported observations. Persistent requirements/risks/decisions reuse
 nasa_items; commitments reference exact versions rather than copying promises.
 
-All Everyday AI operations—pathway, cycle, posture, drift, formality—are tool-free
-pending proposals with strict schemas, declared local IDs, exact known references
-and supplied handbook IDs. No formal document selection is required. They share
+Everyday AI operations produce tool-free pending proposals with strict schemas,
+declared local IDs, exact known references and supplied handbook IDs. Scratch
+allows short advice on the intent and observations. Focused allows short
+planning with lightweight cycles. The saved pathway governs both provider and
+owner-edited proposal validation. AI cannot change pathways. All operations share
 NASA's existing eight workspace calls/hour, $1/source-project rolling-day budget,
 120,000 input-byte and 6,000 output-token caps, ProviderGate and no automatic retry.
 Responses/edits are capped at 10,000 UTF-8 JSON bytes so the complete proposal can
@@ -55,14 +75,14 @@ restoring formal items does not silently restart or roll back cycles/mode.
 
 ## Evidence and unknowns
 
-New Everyday promises retain required_scope and configuration_required. Suitable
-captured evidence, a separate owner review and explicit owner confirmation are
-required for effective verification. Manual captures record scope, configuration
-actually tested and limitations with owner-reported provenance. Owner selection of a known required scope and exact expected project
-configuration is required before verification; the reviewed tested configuration
-must match that expected reference. Fixture/local/live-provider/hosted scopes
-cannot silently substitute for one another; captured web text is not an executed
-runtime test. Relevant constraint/source changes invalidate effective support.
+Focused verification records the observation, its reference and the owner's
+explicit confirmation. It enforces any chosen scope. Owners can capture the
+tested configuration and can require an exact configuration using the evidence
+controls. Structured verification requires a separate review of captured evidence
+with the exact expected and tested configurations and a known required scope.
+Fixture, local, live-provider and hosted scopes remain distinct. Relevant
+constraint or source changes invalidate effective support. Scratch completion and
+work reports are stored separately from promise verification.
 
 These new constraints persist across edits/mode changes. Old records and reviewed
 snapshots keep their original meaning and hashes; their missing new metadata is
@@ -114,7 +134,7 @@ remaining exposure and revisit condition changes operating mode.
 
 ## Validation
 
-`everyday_engineering.php`, `everyday_provider.php`, `everyday_evidence.php`,
+`everyday_pathways.php`, `everyday_engineering.php`, `everyday_provider.php`, `everyday_evidence.php`,
 `everyday_context_pack.php`, `everyday_http.py` and `everyday_ui.cjs` cover authority,
 legacy quarantine, complete-context freshness, references/dependencies, obligation
 retention, atomic rollback, unknown risk, scoped proof, cycle ownership, readable

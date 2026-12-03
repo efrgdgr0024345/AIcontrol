@@ -87,9 +87,15 @@ final class NasaStore
         if(!isset(NasaKnowledge::phases()[$phase]))throw new RuntimeException('Choose a known starting phase.');$reason=self::text($reason,1000,$phase==='pre');
         return $this->transaction(function()use($kind,$source,$phase,$reason):int{
             $existing=$this->rows('SELECT id FROM nasa_projects WHERE source_kind=? AND source_id=?',[$kind,$source]);if($existing)return (int)$existing[0]['id'];
-            $this->execute('INSERT INTO nasa_projects(source_kind,source_id,phase,linked_research_id,task_project_id,created_at)VALUES(?,?,?,?,?,?)',[$kind,$source,$phase,$kind==='research'?$source:null,$kind==='project'?$source:null,time()]);$id=(int)$this->db->lastInsertId();
+            $id=$this->insertNasaProject($kind,$source,$phase);
             if($phase!=='pre'){$this->append($id,'decision','DEC-001','Starting phase selected by owner',$reason,'decided',['alternatives'=>'Begin a new concept study at Pre-Phase A.','revisit'=>'Revisit the phase after reviewing existing evidence; earlier gates are not certified.'],'owner',0);$this->bump($id);}return $id;
         });
+    }
+    private function insertNasaProject(string $kind, int $source, string $phase): int
+    {
+        $this->execute('INSERT INTO nasa_projects(source_kind,source_id,phase,linked_research_id,task_project_id,created_at)VALUES(?,?,?,?,?,?)',
+            [$kind,$source,$phase,$kind==='research'?$source:null,$kind==='project'?$source:null,time()]);
+        return (int)$this->db->lastInsertId();
     }
     public function project(int $id): array
     {
@@ -128,7 +134,19 @@ final class NasaStore
         $need=static fn($k,$max=2000,$empty=false)=>self::text($d[$k]??'',$max,$empty);
         if($kind==='requirement'){
             if(!in_array($status,['unverified','verified'],true)||!in_array($d['method']??'', ['test','analysis','inspection','demonstration'],true))throw new RuntimeException('Choose a verification method and state.');
-            $data=['source'=>$need('source',1000),'method'=>$d['method'],'evidence'=>$need('evidence',2000,true)];if(isset($d['required_scope'])){if(!in_array($d['required_scope'],['unknown','fixture','local','live_provider','hosted','manual'],true))throw new RuntimeException('Choose the evidence scope required by this promise.');$data['required_scope']=$d['required_scope'];}if(($d['configuration_required']??false)===true||($d['configuration_required']??'')==='1')$data['configuration_required']=true;if(isset($d['required_configuration_ref']))$data['required_configuration_ref']=$need('required_configuration_ref',500,true);if(($data['required_scope']??'unknown')!=='unknown'||($data['required_configuration_ref']??'')!=='')$data['configuration_required']=true;if($status==='verified'&&$data['evidence']==='')throw new RuntimeException('Record actual verification evidence before marking a requirement verified.');
+            $data=['source'=>$need('source',1000),'method'=>$d['method'],'evidence'=>$need('evidence',2000,true)];
+            if (isset($d['formality'])) $data['formality']=$d['formality'];
+            if (isset($d['required_scope'])) {
+                if (!in_array($d['required_scope'],['unknown','fixture','local','live_provider','hosted','manual'],true)) throw new RuntimeException('Choose the evidence scope required by this promise.');
+                $data['required_scope']=$d['required_scope'];
+            }
+            if (isset($d['required_configuration_ref'])) $data['required_configuration_ref']=$need('required_configuration_ref',500,true);
+            if (in_array($d['configuration_required']??false,[true,'1'],true)
+                || ($data['required_configuration_ref']??'')!==''
+                || (($data['formality']??null)!=='focused' && ($data['required_scope']??'unknown')!=='unknown')) {
+                $data['configuration_required']=true;
+            }
+            if ($status==='verified' && $data['evidence']==='') throw new RuntimeException('Record actual verification evidence before marking a requirement verified.');
         }elseif($kind==='risk'){
             if(!in_array($status,['open','mitigated','accepted','closed'],true))throw new RuntimeException('Choose a risk state.');
             $data=['owner'=>$need('owner',160),'mitigation'=>$need('mitigation'),'requirement'=>$need('requirement',40,true),'artifact'=>$need('artifact',40,true)];
@@ -150,15 +168,31 @@ final class NasaStore
         }else throw new RuntimeException('Choose a known engineering record type.');
         return $data;
     }
-    public function saveRecord(int $id,string $kind,string $key,string $title,string $content,string $status,array $data,int $version,string $by='owner'): string
+    public function saveRecord(int $id,string $kind,string $key,string $title,string $content,string $status,array $data,int $version,string $by='owner',?int $revision=null): string
     {
-        $this->project($id);if($kind==='requirement'&&$key!==''&&($old=$this->current($id,$kind,$key))){$oldData=json_decode($old['data_json'],true,64,JSON_THROW_ON_ERROR);if(($oldData['configuration_required']??false)===true)$data['configuration_required']=true;if(!array_key_exists('required_scope',$data)&&isset($oldData['required_scope']))$data['required_scope']=$oldData['required_scope'];if(!array_key_exists('required_configuration_ref',$data)&&isset($oldData['required_configuration_ref']))$data['required_configuration_ref']=$oldData['required_configuration_ref'];}$inputData=$data;$data=$this->validateRecord($id,$kind,$title,$content,$data,$status);
-        return $this->transaction(function()use($id,$kind,$key,$title,$content,$status,$data,$inputData,$version,$by):string{
-            if($kind==='requirement'&&$status==='verified'){$this->assertVerifiedEvidence($id,$key,$title,$content,$data+['verification_confirmed'=>$inputData['verification_confirmed']??false],$by);if(self::requiresScopedEvidence($data)&&!$this->hasScopedReviewedEvidence($id,$key,$title,$content,$data))throw new RuntimeException('Review evidence for the required scope and tested project configuration before confirming this promise.');$data['owner_confirmation']=['subject_hash'=>self::subjectHash($kind,$title,$content,$data),'by'=>'owner','created_at'=>time()];}
+        return $this->transaction(function()use($id,$kind,$key,$title,$content,$status,$data,$version,$by,$revision):string{
+            $project=$this->project($id);
+            if ($revision!==null && (int)$project['revision']!==$revision) throw new RuntimeException('Project changed. Refresh before saving the promise.');
+            if ($kind==='requirement') {
+                $old = $key!=='' ? $this->current($id,$kind,$key) : null;
+                $data = $this->engineeringPromisePolicy($id, $data, $old);
+            }
+            $confirmed=$data['verification_confirmed']??false;
+            $data=$this->validateRecord($id,$kind,$title,$content,$data,$status);
+            if($kind==='requirement'&&$status==='verified')$data=$this->confirmRequirement($id,$key,$title,$content,$data,$confirmed,$by);
             if($key===''){$prefix=['requirement'=>'REQ','risk'=>'RISK','tpm'=>'TPM','decision'=>'DEC','tailoring'=>'TAIL','interface'=>'IF'][$kind];$number=(int)$this->rows('SELECT COUNT(DISTINCT item_key) AS n FROM nasa_items WHERE project_id=? AND kind=?',[$id,$kind])[0]['n']+1;$key=$prefix.'-'.str_pad((string)$number,3,'0',STR_PAD_LEFT);}
             elseif(!preg_match('/^(REQ|RISK|TPM|DEC|TAIL|IF)-[0-9]{3,10}$/D',$key)||!$this->current($id,$kind,$key))throw new RuntimeException('Choose a record from this project.');
             $this->append($id,$kind,$key,trim($title),trim($content),$status,$data,$by,$version);$this->bump($id);return $key;
         });
+    }
+    private function confirmRequirement(int $id,string $key,string $title,string $content,array $data,mixed $confirmed,string $by): array
+    {
+        $this->assertVerifiedEvidence($id,$key,$title,$content,$data+['verification_confirmed'=>$confirmed],$by);
+        if(self::requiresCompatibleEvidence($data)&&!$this->hasScopedReviewedEvidence($id,$key,$title,$content,$data)) {
+            throw new RuntimeException('Review evidence that supports the required scope and any required project configuration before confirming this promise.');
+        }
+        $data['owner_confirmation']=['subject_hash'=>self::subjectHash('requirement',$title,$content,$data),'by'=>'owner','created_at'=>time()];
+        return $data;
     }
     public static function requirementWarnings(string $statement): array
     {
@@ -177,10 +211,11 @@ final class NasaStore
         });
     }
     public static function requiresScopedEvidence(array $data): bool {return ($data['configuration_required']??false)===true||($data['required_scope']??'unknown')!=='unknown'||($data['required_configuration_ref']??'')!=='';}
+    public static function requiresCompatibleEvidence(array $data): bool {return ($data['formality']??null)==='focused'||self::requiresScopedEvidence($data);}
     public function isVerifiedRequirement(int $id,array $record): bool
     {
         $data=$record['data']??json_decode($record['data_json']??'{}',true,64,JSON_THROW_ON_ERROR);$confirmation=$data['owner_confirmation']??null;
-        return ($record['status']??'')==='verified'&&is_array($confirmation)&&($confirmation['by']??'')==='owner'&&is_int($confirmation['created_at']??null)&&$confirmation['created_at']>0&&is_string($confirmation['subject_hash']??null)&&hash_equals($confirmation['subject_hash'],self::subjectHash('requirement',$record['title'],$record['content'],$data))&&$this->hasReviewedEvidence($id,$record['item_key'],$record['title'],$record['content'],$data)&&(!self::requiresScopedEvidence($data)||$this->hasScopedReviewedEvidence($id,$record['item_key'],$record['title'],$record['content'],$data));
+        return ($record['status']??'')==='verified'&&is_array($confirmation)&&($confirmation['by']??'')==='owner'&&is_int($confirmation['created_at']??null)&&$confirmation['created_at']>0&&is_string($confirmation['subject_hash']??null)&&hash_equals($confirmation['subject_hash'],self::subjectHash('requirement',$record['title'],$record['content'],$data))&&$this->hasReviewedEvidence($id,$record['item_key'],$record['title'],$record['content'],$data)&&(!self::requiresCompatibleEvidence($data)||$this->hasScopedReviewedEvidence($id,$record['item_key'],$record['title'],$record['content'],$data));
     }
     public static function riskScore(array $data): ?int
     {

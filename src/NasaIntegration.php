@@ -263,8 +263,10 @@ trait NasaIntegration
                         $previousData=json_decode($previous['data_json'],true,64,JSON_THROW_ON_ERROR);
                         foreach(['configuration_required','required_scope','required_configuration_ref'] as $constraint)if(array_key_exists($constraint,$previousData))$data[$constraint]=$previousData[$constraint];
                     }elseif($everyday&&$targetKey===''){
-                        $data['configuration_required']=true;$data['required_scope']='unknown';unset($data['required_configuration_ref']);
+                        $data['required_scope']='unknown';
+                        unset($data['configuration_required'],$data['required_configuration_ref']);
                     }
+                    $data=$this->engineeringPromisePolicy($project,$data,$previous);
                 }elseif($targetKind==='risk'&&$everyday&&$targetKey===''){
                     $data['rating_status']='not_assessed';foreach(['likelihood','consequence','residual_likelihood','residual_consequence'] as $rating)$data[$rating]=null;
                 }
@@ -275,6 +277,33 @@ trait NasaIntegration
             }
             $row=$this->append($project,$targetKind,$targetKey,$draftTitle,$draftContent,$status,$draftData,'owner_research_draft',$expectedVersion);$item=$this->rows('SELECT * FROM nasa_items WHERE id=?',[$row])[0];
             $this->appendProvenance($item,$snapshot,$provenanceNote);$this->bump($project);return $targetKey;
+        });
+    }
+
+    public function verifyFocusedPromise(int $project, string $key, int $version, int $revision, array $manual, string $confirmed): void
+    {
+        if ($confirmed !== '1') {
+            throw new RuntimeException('Confirm that you reviewed the observation and it supports this promise.');
+        }
+        $this->transaction(function () use ($project, $key, $version, $revision, $manual, $confirmed): void {
+            if ((int)$this->project($project)['revision'] !== $revision || EverydayPathway::active($this->engineeringProfile($project)) === null) {
+                throw new RuntimeException('Refresh the Everyday workspace before verifying this promise.');
+            }
+            $item = $this->integrationItem($project, 'requirement', $key, $version);
+            $data = json_decode($item['data_json'], true, 64, JSON_THROW_ON_ERROR);
+            if (($data['formality'] ?? null) !== 'focused' || ($data['configuration_required'] ?? false) || ($data['required_configuration_ref'] ?? '') !== '') {
+                throw new RuntimeException('Use the separate evidence review and verification form for this promise.');
+            }
+            $snapshot = $this->manualEvidence($manual + ['title'=>'Verification observation', 'method'=>$data['method']]);
+            $requiredScope = $data['required_scope'] ?? 'unknown';
+            if ($requiredScope !== 'unknown' && $snapshot['evidence_scope'] !== $requiredScope) {
+                throw new RuntimeException('Record an observation from the evidence scope required by this promise.');
+            }
+            $this->appendProvenance($item, $snapshot, '', null, 'reviewed', 'Owner reviewed this observation when confirming the promise.');
+            $data['evidence'] = $snapshot['reference'];
+            $data = $this->confirmRequirement($project, $key, $item['title'], $item['content'], $data, $confirmed, 'owner');
+            $this->append($project,'requirement',$key,$item['title'],$item['content'],'verified',$data,'owner',$version);
+            $this->bump($project);
         });
     }
 

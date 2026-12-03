@@ -21,7 +21,9 @@ final class NasaProvider
         if(!in_array($action,['generate','review','collaborate'],true))throw new RuntimeException('Choose an AI drafting, collaboration or review action.');
         if($action==='generate'&&(!$types||count($types)>8||count(array_unique($types))!==count($types)||array_diff($types,array_keys(NasaKnowledge::ARTIFACTS))))throw new RuntimeException('Choose known artifact types.');
         if($action==='collaborate')NasaStore::proposalSchema($types);
-        $context=$this->store->context($id);$input=json_encode(['context'=>$context,'requested_artifacts'=>$types,'handbook'=>['reference'=>'NASA/SP-2016-6105 Rev 2','version'=>NasaKnowledge::VERSION,'technical_processes'=>NasaKnowledge::processes(),'process_mechanics'=>NasaKnowledge::processDetails(),'tailoring_criteria'=>NasaKnowledge::tailoringCriteria(),'phase_criteria'=>NasaKnowledge::phaseCriteria()[$context['project']['phase']],'practice_notes'=>NasaKnowledge::practiceNotes(),'artifact_guidance'=>array_map(static fn($a)=>array_slice($a,0,3),NasaKnowledge::ARTIFACTS),'phase'=>NasaKnowledge::phases()[$context['project']['phase']]]],JSON_THROW_ON_ERROR);
+        $context=$this->store->context($id);
+        if(EverydayPathway::active($context['engineering']['profile'])!==null)throw new RuntimeException('Choose NASA Managed before requesting a formal AI draft or review.');
+        $input=json_encode(['context'=>$context,'requested_artifacts'=>$types,'handbook'=>['reference'=>'NASA/SP-2016-6105 Rev 2','version'=>NasaKnowledge::VERSION,'technical_processes'=>NasaKnowledge::processes(),'process_mechanics'=>NasaKnowledge::processDetails(),'tailoring_criteria'=>NasaKnowledge::tailoringCriteria(),'phase_criteria'=>NasaKnowledge::phaseCriteria()[$context['project']['phase']],'practice_notes'=>NasaKnowledge::practiceNotes(),'artifact_guidance'=>array_map(static fn($a)=>array_slice($a,0,3),NasaKnowledge::ARTIFACTS),'phase'=>NasaKnowledge::phases()[$context['project']['phase']]]],JSON_THROW_ON_ERROR);
         if(strlen($input)>120000)throw new RuntimeException('Project context is too large for one bounded review. Export it and narrow the saved records before requesting AI help.');
         $text=self::string();$artifact=['type'=>'string','enum'=>array_keys(NasaKnowledge::ARTIFACTS)];
         $schema=$action==='review'?self::object(['summary'=>self::string(2000),'strengths'=>self::list($text,5),'gaps'=>self::list(self::object(['severity'=>['type'=>'string','enum'=>['high','medium','low']],'title'=>self::string(160),'detail'=>$text,'artifact'=>$artifact]),10),'next_actions'=>self::list($text,5)]):self::object([
@@ -41,15 +43,17 @@ final class NasaProvider
         EverydayPrompt::operation($operation);if($types)throw new RuntimeException('Everyday engineering does not require an artifact selection.');
         $context=$this->store->everydayContext($id);
         if(!is_string($context['context_hash']??null)||!preg_match('/^[a-f0-9]{64}$/D',$context['context_hash'])||!is_array($context['manifest']??null))throw new RuntimeException('Everyday context could not be verified before dispatch.');
+        $pathway=EverydayPathway::active($context['engineering']['profile'])??throw new RuntimeException('Choose an Everyday pathway before requesting Everyday advice.');
+        EverydayPathway::validateOperation($pathway,$operation);
         EverydayPrompt::validateManifest($context['manifest']);
-        $input=json_encode(['operation'=>$operation,'prompt_version'=>EverydayPrompt::VERSION,'schema_version'=>EverydayPrompt::SCHEMA_VERSION,'knowledge_version'=>NasaKnowledge::VERSION,
+        $input=json_encode(['operation'=>$operation,'pathway'=>$pathway,'prompt_version'=>EverydayPrompt::VERSION,'schema_version'=>EverydayPrompt::SCHEMA_VERSION,'knowledge_version'=>NasaKnowledge::VERSION,
             'context'=>$context,'principles'=>EverydayPrompt::principles(),
             'request_bounds'=>['workspace_requests_per_hour'=>self::HOURLY,'source_project_usd_per_rolling_day'=>self::DAILY_USD,'maximum_output_tokens'=>6000,'maximum_input_json_bytes'=>120000,'maximum_reviewable_proposal_bytes'=>EverydayPrompt::MAX_PROPOSAL_BYTES],
             'record_reference_rule'=>'Use exact current manifest references or declared new:<local_id> members. No authority or evidence records may be manufactured.'],JSON_THROW_ON_ERROR);
         if(strlen($input)>120000)throw new RuntimeException('Authoritative everyday context is too large for one bounded request. Narrow the saved working set before requesting advice; no provider call was sent.');
         $model=getenv('AICONTROL_OPENAI_MODEL')?:'gpt-4.1-mini';if(!UsageMeter::rates($model))throw new RuntimeException('Current pricing is unavailable for the selected engineering model.');
-        $body=['model'=>$model,'store'=>false,'service_tier'=>'default','max_output_tokens'=>6000,'instructions'=>EverydayPrompt::instructions($operation),'input'=>$input,
-            'text'=>['format'=>['type'=>'json_schema','name'=>'everyday_engineering_'.$operation,'strict'=>true,'schema'=>EverydayPrompt::schema($operation)]]];
+        $body=['model'=>$model,'store'=>false,'service_tier'=>'default','max_output_tokens'=>6000,'instructions'=>EverydayPrompt::instructions($operation,$pathway),'input'=>$input,
+            'text'=>['format'=>['type'=>'json_schema','name'=>'everyday_engineering_'.$operation,'strict'=>true,'schema'=>EverydayPrompt::schema($operation,$pathway)]]];
         if(str_starts_with($model,'gpt-5.4-nano'))$body['reasoning']=['effort'=>'none'];return $body;
     }
     private static function validate(mixed $v,array $s): void
@@ -79,8 +83,11 @@ final class NasaProvider
     {
         return ProviderGate::run($this->store->directory,function()use($id,$action,$types):int{
             if(!$this->transport&&!AgentRunner::configured())throw new RuntimeException('Connect OpenAI in Admin for optional AI drafting. Manual planning works without it.');
-            $everyday=in_array($action,EverydayPrompt::OPERATIONS,true);$p=$this->store->project($id);$body=$this->body($id,$action,$types);$input=json_decode($body['input'],true,64,JSON_THROW_ON_ERROR);$contextHash=$everyday?$input['context']['context_hash']:hash('sha256',json_encode($input['context'],JSON_THROW_ON_ERROR));$rates=UsageMeter::rates($body['model']);$reserve=round((strlen(json_encode($body,JSON_THROW_ON_ERROR))+2048)*$rates['input_per_million']/1e6+6000*$rates['output_per_million']/1e6,9);
+            $everyday=in_array($action,EverydayPrompt::OPERATIONS,true);$body=$this->body($id,$action,$types);$input=json_decode($body['input'],true,64,JSON_THROW_ON_ERROR);
+            $p=$this->store->project($id);$p['revision']=$input['context']['project']['revision'];
+            $contextHash=$everyday?$input['context']['context_hash']:hash('sha256',json_encode($input['context'],JSON_THROW_ON_ERROR));$rates=UsageMeter::rates($body['model']);$reserve=round((strlen(json_encode($body,JSON_THROW_ON_ERROR))+2048)*$rates['input_per_million']/1e6+6000*$rates['output_per_million']/1e6,9);
             $request=$this->store->transaction(function()use($id,$action,$p,$body,$reserve):int{
+                if ((int)$this->store->project($id)['revision'] !== (int)$p['revision']) throw new RuntimeException('Project changed before requesting advice. Refresh and review the current pathway.');
                 $this->store->execute("UPDATE nasa_ai_requests SET status='uncertain',error='Previous worker ended without confirmation; no automatic retry.',finished_at=? WHERE status='pending'",[time()]);
                 $n=(int)$this->store->rows('SELECT COUNT(*) AS n FROM nasa_ai_requests WHERE created_at>?',[time()-3600])[0]['n'];if($n>=self::HOURLY)throw new RuntimeException('NASA AI allowance reached: eight requests per workspace per hour.');
                 $spent=(float)$this->store->rows('SELECT COALESCE(SUM(COALESCE(estimated_usd,0)+reserved_usd),0) AS n FROM nasa_ai_requests WHERE source_kind=? AND source_id=? AND created_at>?',[$p['source_kind'],$p['source_id'],time()-86400])[0]['n'];if($spent+$reserve>self::DAILY_USD)throw new RuntimeException('NASA AI allowance reached: $1 USD per source project per rolling day.');
@@ -95,7 +102,7 @@ final class NasaProvider
                 $result=json_decode($text,true,64,JSON_THROW_ON_ERROR);self::validate($result,$body['text']['format']['schema']);
                 if($action==='generate'){$receivedTypes=array_column($result['artifacts'],'type');if(count($receivedTypes)!==count($types)||array_diff($receivedTypes,$types)||array_diff($types,$receivedTypes)||count(array_unique($receivedTypes))!==count($receivedTypes)||!in_array('requirements',$types,true)&&$result['requirements']||!in_array('risks',$types,true)&&$result['risks'])throw new RuntimeException('AI draft exceeded the selected artifact scope.');}
                 if($action==='collaborate')NasaStore::validateProposal($result,$types);
-                if($everyday){NasaStore::validateEverydayEnvelope($result,$action);EverydayPrompt::validateReferences($result,$input['context']['manifest']);}
+                if($everyday){NasaStore::validateEverydayEnvelope($result,$action,$input['pathway']);EverydayPrompt::validateReferences($result,$input['context']['manifest']);}
                 $unchanged=hash_equals($contextHash,$everyday?$this->store->everydayContextHash($id):hash('sha256',json_encode($this->store->context($id),JSON_THROW_ON_ERROR)));
                 $applied=$unchanged&&($everyday?$this->store->retainEverydayProposal($id,(int)$p['revision'],$action,$result,$request,$contextHash,$input['context']['manifest'])>0:($action==='collaborate'?$this->store->retainProposal($id,$request,(int)$p['revision'],$contextHash,$types,$result):$this->store->applyAi($id,(int)$p['revision'],$action,$result,$contextHash)));
                 $this->store->execute('UPDATE nasa_ai_requests SET status=?,result_json=?,error=?,finished_at=? WHERE id=?',[$applied?'complete':'superseded',json_encode($result,JSON_THROW_ON_ERROR),$applied?null:'Project changed during generation. Response retained; current records were not overwritten.',time(),$request]);

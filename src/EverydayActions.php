@@ -18,18 +18,23 @@ final class EverydayActions
     }
     public static function serve(string $directory,string $action,string $entry): void
     {
-        $id=0;$promotionRun=$promotionNode=null;
+        $id=0;$promotionRun=$promotionNode=null;$section='';
         try{
             $s=new NasaStore($directory);
             if($action==='nasa_everyday_start'){
                 if(self::input('promote_run')!==''||self::input('promote_node')!==''){$promotionRun=NasaStore::id(self::input('promote_run'));$promotionNode=NasaStore::id(self::input('promote_node'));}
-                $id=$s->start(self::input('source_kind'),self::id('source_id'));$p=$s->project($id);
-                if($s->engineeringProfile($id)['mode']==='rigorous'&&((int)$p['revision']>0||$p['phase']!=='pre'||$s->items($id)))throw new RuntimeException('Use the operating-mode decision to change an existing NASA Managed workspace.');
-                $s->startEveryday($id,(int)$p['revision']);
+                $id=$s->startEverydayForSource(self::input('source_kind'),self::id('source_id'),self::input('pathway'),self::input('intent'),self::input('tags'));
             }else{
                 $id=self::id('nasa_project');$s->project($id);
                 switch($action){
-                    case 'nasa_everyday_mode':$s->setEngineeringMode($id,self::input('mode'),self::input('reason'),self::input('exposure'),self::input('revisit'),self::id('revision',true));break;
+                    case 'nasa_everyday_mode':$s->setEngineeringMode($id,self::input('mode'),self::input('reason'),self::input('exposure'),self::input('revisit'),self::id('revision',true),self::input('pathway'));break;
+                    case 'nasa_everyday_pathway':
+                        $from=EverydayPathway::active($s->engineeringProfile($id));
+                        $pathway=EverydayPathway::validate(self::input('pathway'));
+                        if(self::input('promote_run')!==''||self::input('promote_node')!==''){$promotionRun=self::id('promote_run');$promotionNode=self::id('promote_node');}
+                        $s->setEngineeringPathway($id,$pathway,self::input('reason'),self::id('revision',true));
+                        $section=EverydayPathway::level($pathway)>EverydayPathway::level($from)?'engineering-pathway-checklist':'engineering-pathway-settings';
+                        break;
                     case 'nasa_everyday_ai':(new NasaProvider($s))->run($id,self::input('operation'));break;
                     case 'nasa_everyday_proposal_edit':$s->editEverydayProposal($id,self::input('proposal_key'),self::id('version'),self::object('proposal_json'));break;
                     case 'nasa_everyday_proposal_accept':case 'nasa_everyday_proposal_reject':$s->decideEverydayProposal($id,self::input('proposal_key'),self::id('version'),$action==='nasa_everyday_proposal_accept'?'adopt':'reject');break;
@@ -40,14 +45,23 @@ final class EverydayActions
                             elseif(self::input('dispositions_json')!=='')$dispositions=self::object('dispositions_json');
                         }
                         $s->transitionCycle($id,self::input('cycle_key'),self::id('version'),$transition,self::input('reason'),$dispositions,self::id('revision',true),self::input('configuration_ref'));break;
-                    case 'nasa_everyday_object':$s->saveEverydayObject($id,self::input('object_key'),self::id('version'),self::input('title'),self::input('content'),self::id('revision',true));break;
+                    case 'nasa_everyday_cycle_create':
+                        $s->createFocusedCycle($id,self::input('title'),self::input('content'),self::id('revision',true));$section='everyday-cycle';break;
+                    case 'nasa_everyday_object':$s->saveEverydayObject($id,self::input('object_key'),self::id('version',true),self::input('title'),self::input('content'),self::id('revision',true),isset($_POST['tags'])?self::input('tags'):null);break;
                     case 'nasa_everyday_observation':$s->reportCommitment($id,self::input('commitment_key'),self::id('version'),self::input('state'),self::input('source'),self::input('scope'),self::input('observation'),self::input('limitations'),self::id('revision',true),self::input('configuration_ref'));break;
+                    case 'nasa_everyday_intent_result':
+                        $s->recordIntentResult($id,self::id('version'),self::id('revision',true),self::input('state'),self::input('observation'));$section='everyday-results';break;
+                    case 'nasa_everyday_verify':
+                        $s->verifyFocusedPromise($id,self::input('item_key'),self::id('version'),self::id('revision',true),
+                            ['content'=>self::input('observation'),'reference'=>self::input('evidence'),'scope'=>self::input('scope'),'configuration_ref'=>self::input('configuration_ref'),'limitations'=>self::input('limitations')],self::input('verification_confirmed'));
+                        $section='everyday-results';break;
                     default:throw new RuntimeException('Unknown everyday engineering action.');
                 }
             }
             Diagnostics::record('engineering.owner_action',['action'=>$action,'project_id'=>$id]);
             $location=$entry.'?view=nasa&nasa_project='.$id;
             if($promotionRun!==null)$location.='&promote_run='.$promotionRun.'&promote_node='.$promotionNode;
+            if($section!=='')$location.='#'.$section;
             header('Location: '.$location,true,303);
         }catch(\Throwable $failure){
             Diagnostics::record('engineering.action.failed',['action'=>$action,'project_id'=>$id],$failure);http_response_code(422);header('Content-Type: application/json; charset=utf-8');

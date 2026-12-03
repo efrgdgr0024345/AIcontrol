@@ -36,6 +36,7 @@ jobs:
           php tests/nasa_context_pack.php
           php tests/nasa_atomicity.php
           php tests/everyday_engineering.php
+          php tests/everyday_pathways.php
           php tests/everyday_provider.php
           php tests/everyday_evidence.php
           php tests/everyday_context_pack.php

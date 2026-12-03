@@ -3362,7 +3362,9 @@ window.AIcontrolResearchVoice = (() => {
   tab.addEventListener('keydown',event=>{const next=event.key==='ArrowRight'?(index+1)%tabs.length:event.key==='ArrowLeft'?(index+tabs.length-1)%tabs.length:event.key==='Home'?0:event.key==='End'?tabs.length-1:null;if(next!==null){event.preventDefault();open(tabs[next].dataset.everydayTab,true);history.replaceState(null,'','#everyday-'+tabs[next].dataset.everydayTab);}});
  }
  for(const link of root.querySelectorAll('[data-everyday-open]'))link.addEventListener('click',event=>{event.preventDefault();open(link.dataset.everydayOpen,true);history.replaceState(null,'','#everyday-'+link.dataset.everydayOpen);});
- const initial=location.hash.startsWith('#everyday-')?location.hash.slice(10):'pathway';open(panels.some(p=>p.dataset.everydayPanel===initial)?initial:'pathway');
+ const first=tabs[0]?.dataset.everydayTab;
+ const initial=location.hash.startsWith('#everyday-')?location.hash.slice(10):first;
+ open(panels.some(p=>p.dataset.everydayPanel===initial)?initial:first);
  let submitting=false;
  root.addEventListener('submit',event=>{
   const form=event.target;if(!form.matches('[data-everyday-form]')||form.elements.action.value==='nasa_export')return;
@@ -4472,6 +4474,14 @@ body.research-map-open { overflow:hidden; }
 .everyday-workspace .ee-hero [data-everyday-operation]:empty { display:none; }
 .everyday-workspace .ee-hero [data-everyday-operation][role=alert] { background:#452633; border:1px solid #d6a2ad; padding:12px; border-radius:8px; color:#ffdee5; }
 .everyday-workspace .ee-intent-editor { border-left:3px solid #6c9aa3; }
+.ee-pathway-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr)); gap:12px; margin:16px 0; padding:0; border:0; }
+.ee-pathway-options > div { border:1px solid var(--tblr-border-color); border-radius:8px; padding:12px; }
+.ee-pathway-options label { font-weight:650; min-height:28px; }
+.ee-pathway-options p { margin:4px 0 0; }
+.ee-pathway-suggestion { margin:12px 0; }
+.everyday-workspace .ee-hero-scratch { grid-template-areas:"main actions" "status status"; }
+.everyday-workspace .ee-owner-form { margin-block:12px; }
+.everyday-workspace .ee-owner-form > summary { padding:14px 18px; }
 
 .everyday-workspace .ee-route { list-style:none; padding:0; margin:20px 0 26px; }
 .everyday-workspace .ee-route-step { position:relative; display:grid; grid-template-columns:44px minmax(0,1fr); gap:18px; padding-bottom:18px; }

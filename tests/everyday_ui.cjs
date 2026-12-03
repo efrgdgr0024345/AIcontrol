@@ -6,7 +6,7 @@ const {spawn,spawnSync}=require('child_process');
  const env={...process.env,AICONTROL_PRIVATE_DIR:home,AICONTROL_LOCAL_DEV:'1',AICONTROL_PIN_VERIFIED:'1',AICONTROL_OPENAI_API_KEY:'synthetic-everyday-only'};
  const run=args=>{const r=spawnSync(php,args,{cwd:root,env,encoding:'utf8'});if(r.status)throw Error(r.stderr||r.stdout);return r.stdout;};
  run(['bin/setup.php','--access-mode=local','--private-dir='+home,'--public-root='+root]);
- run(['-r',`require 'src/PanelStore.php';$p=new AIcontrol\\PanelStore(getenv('AICONTROL_PRIVATE_DIR').'/panel.sqlite');$p->createProject('Everyday recovery project','Help the owner resume research without confusing an unknown request outcome with saved results.');$p->createProject('Unselected project','PRIVATE-OTHER-EVERYDAY-UI');`]);
+ run(['-r',`require 'src/PanelStore.php';$p=new AIcontrol\\PanelStore(getenv('AICONTROL_PRIVATE_DIR').'/panel.sqlite');$p->createProject('Everyday recovery project','Help the owner resume research without confusing an unknown request outcome with saved results.');$p->createProject('Unselected project','PRIVATE-OTHER-EVERYDAY-UI');$p->createProject('Label correction','Make the archive label readable on phones.');`]);
  const source=fs.readFileSync(path.join(root,'tests/everyday_provider.php'),'utf8');const fixture=source.slice(source.indexOf('function everydayProviderResult('),source.indexOf('function everydayProviderReply('));if(!fixture.startsWith('function everydayProviderResult('))throw Error('Everyday provider fixture unavailable');
  const router=path.join(temporary,'router.php');
  fs.writeFileSync(router,String.raw`<?php
@@ -25,7 +25,7 @@ namespace {$_SERVER['SCRIPT_NAME']='/loader.php';require getenv('EVERYDAY_TEST_R
  try{
   for(let i=0;i<80;i++){try{if((await fetch(base+'?health=1')).ok)break;}catch{}await new Promise(r=>setTimeout(r,40));}
   browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH||['/usr/bin/chromium','/usr/bin/google-chrome'].find(fs.existsSync),args:['--no-sandbox']});const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.goto(base+'?view=nasa&source=project:1');await page.getByRole('button',{name:'Start everyday workspace',exact:true}).click();await page.waitForURL(/nasa_project=1/);await page.getByRole('heading',{name:'A clear route, with evidence you can follow.',exact:true}).waitFor();
+  await page.goto(base+'?view=nasa&source=project:1');await page.getByRole('radio',{name:'Structured',exact:true}).check();await page.getByRole('button',{name:'Start everyday workspace',exact:true}).click();await page.waitForURL(/nasa_project=1/);await page.getByRole('heading',{name:'A clear route, with evidence you can follow.',exact:true}).waitFor();
   const tab=async name=>page.getByRole('tab',{name,exact:true}).click();const form=action=>page.locator('form[data-everyday-form]:has(input[name=action][value="'+action+'"])');
   const submit=async(f,label)=>{await Promise.all([page.waitForNavigation({waitUntil:'domcontentloaded'}),f.getByRole('button',{name:label,exact:true}).press('Enter')]);};
   const state=()=>JSON.parse(run(['-r',`$d=new PDO('sqlite:'.getenv('AICONTROL_PRIVATE_DIR').'/panel.sqlite');echo json_encode(['objects'=>$d->query('SELECT COUNT(*) FROM engineering_object_versions')->fetchColumn(),'items'=>$d->query('SELECT COUNT(*) FROM nasa_items')->fetchColumn(),'artifacts'=>$d->query("SELECT COUNT(*) FROM nasa_items WHERE kind='artifact'")->fetchColumn(),'cycles'=>$d->query("SELECT COUNT(*) FROM engineering_object_versions WHERE kind='cycle'")->fetchColumn()]);`]));
@@ -57,6 +57,46 @@ namespace {$_SERVER['SCRIPT_NAME']='/loader.php';require getenv('EVERYDAY_TEST_R
   fs.mkdirSync(path.join(root,'test-artifacts'),{recursive:true});for(const width of [1440,390]){await page.setViewportSize({width,height:width===390?844:1000});await page.emulateMedia({colorScheme:width===390?'dark':'light'});for(const name of ['Pathway','Current cycle','Results','Why this?','History']){await tab(name);await audit();if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Everyday overflow: '+width+' '+name);}await tab(width===390?'Results':'Pathway');await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:path.join(root,'test-artifacts','ui-everyday-'+(width===390?'mobile':'desktop')+'.png'),fullPage:true});if(width===1440){await tab('Results');await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:path.join(root,'test-artifacts','ui-everyday-desktop-results.png'),fullPage:true});}}
   await page.getByRole('tab',{name:'Pathway',exact:true}).focus();await page.keyboard.press('ArrowRight');if(await page.getByRole('tab',{name:'Current cycle',exact:true}).getAttribute('aria-selected')!=='true')throw Error('Everyday keyboard tabs failed');
   const plainContext=await browser.newContext({javaScriptEnabled:false}),plain=await plainContext.newPage();await plain.goto(base+'?view=nasa&nasa_project=1');if(!await plain.locator('#everyday-results').isVisible()||!await plain.locator('#everyday-why').isVisible())throw Error('No-JavaScript evidence/trace reading unavailable');const beforeAdvice=state();await Promise.all([plain.waitForNavigation({waitUntil:'domcontentloaded'}),plain.getByRole('button',{name:'Review current posture',exact:true}).press('Enter')]);if(JSON.stringify(state())!==JSON.stringify(beforeAdvice))throw Error('No-JavaScript posture proposal changed operative records');await Promise.all([plain.waitForNavigation({waitUntil:'domcontentloaded'}),plain.locator('.everyday-proposal').first().getByRole('button',{name:'Reject proposal',exact:true}).press('Enter')]);if(!(await plain.locator('.everyday-proposal').first().innerText()).includes('rejected'))throw Error('No-JavaScript owner rejection was not retained');await plain.getByText('Read and correct the intent',{exact:true}).click();await plain.getByText('Edit owner intent',{exact:true}).click();const correcting=plain.locator('form:has(input[value=nasa_everyday_object])').first();await correcting.getByLabel('Intent, desired outcome and boundaries',{exact:true}).fill('Owner-corrected outcome: recover saved research without implying that an unknown provider request succeeded.');await Promise.all([plain.waitForNavigation({waitUntil:'domcontentloaded'}),correcting.getByRole('button',{name:'Save owner record version',exact:true}).press('Enter')]);if(!(await plain.locator('[data-everyday-workspace]').innerText()).includes('Owner-corrected outcome'))throw Error('No-JavaScript owner intent correction was not saved');await plainContext.close();
-  if(errors.length)throw Error(errors.join('\n'));console.log('PASS: everyday zero-document pathway, pending/edit/adopt authority, owner cycle start/replan/incomplete closure and forecast inspection/new-cycle start, mission/connected route and truthful five-step evidence trail, scoped observation/proof guard/owner confirmation, handbook trace, desktop/mobile axe, keyboard and no-JS proposal rejection/intent correction (synthetic provider).');
+  const native=await browser.newContext({javaScriptEnabled:false,viewport:{width:390,height:844},reducedMotion:'reduce'});
+  const pathways=await native.newPage();
+  const nativeForm=action=>pathways.locator('form:has(input[name=action][value="'+action+'"])');
+  const nativeSubmit=async scope=>Promise.all([pathways.waitForNavigation({waitUntil:'domcontentloaded'}),scope.press('Enter')]);
+  await pathways.goto(base+'?view=nasa&source=project:3');
+  const focusedRadio=pathways.getByRole('radio',{name:'Focused',exact:true});
+  if(!await focusedRadio.isChecked())throw Error('New Engineering work did not default to Focused');
+  await pathways.getByText('Suggest a pathway',{exact:true}).press('Enter');
+  if(!await focusedRadio.isChecked())throw Error('Advisory suggestion modified the pathway selection');
+  await pathways.getByRole('radio',{name:'Scratch',exact:true}).press('Space');
+  await nativeForm('nasa_everyday_start').getByLabel('Tags (optional, comma-separated)').fill('UI, label');
+  await nativeSubmit(pathways.getByRole('button',{name:'Start everyday workspace'}));
+  if(!await pathways.locator('[data-engineering-pathway=scratch]').isVisible()||await pathways.getByRole('link',{name:'Current cycle',exact:true}).count())throw Error('Scratch required or showed an empty cycle');
+  await nativeForm('nasa_everyday_intent_result').getByLabel('What did you observe or learn?').fill('The corrected label wraps cleanly.');
+  await nativeSubmit(pathways.getByRole('button',{name:'Save observation or result'}));
+  await nativeSubmit(pathways.getByRole('button',{name:'Mark done',exact:true}));
+  if(!await pathways.locator('.ee-hero-actions').getByText('Owner marked done',{exact:true}).isVisible())throw Error('Scratch owner completion was not visible');
+  await pathways.getByText('Change pathway',{exact:true}).press('Enter');
+  await nativeSubmit(pathways.getByRole('button',{name:'Promote to Focused',exact:true}));
+  if(!await pathways.getByRole('heading',{name:'Focused setup checklist'}).isVisible()||!await pathways.getByText('The corrected label wraps cleanly.',{exact:true}).first().isVisible())throw Error('Scratch promotion lost guidance or observations');
+  await pathways.getByText('Add a promise',{exact:true}).press('Enter');
+  const create=nativeForm('nasa_save_record').first();
+  await create.getByLabel('Promise title').fill('Readable archive label');
+  await create.getByLabel('What behaviour will you verify?').fill('The archive label wraps on a phone.');
+  await create.getByLabel('How will you check it?').selectOption('inspection');
+  await nativeSubmit(create.getByRole('button',{name:'Save unverified promise'}));
+  await pathways.getByText('Verify REQ-001 with an observation',{exact:true}).press('Enter');
+  const confirm=nativeForm('nasa_everyday_verify');
+  await confirm.getByLabel('What did you observe when you checked the promise?').fill('The label wraps and remains legible.');
+  await confirm.getByLabel('Source or result reference').fill('Manual inspection on a phone');
+  const confirmation=confirm.getByRole('checkbox');
+  await confirmation.press('Space');
+  if(!await confirmation.isChecked())throw Error('Focused verification confirmation is unavailable from the keyboard');
+  await nativeSubmit(confirm.getByRole('button',{name:'Confirm promise verification'}));
+  if(!await pathways.locator('.ee-proof').getByText('Owner-confirmed for this promise',{exact:true}).isVisible())throw Error('Focused proof needed an exact build or failed to record owner verification');
+  await pathways.getByText('Change pathway',{exact:true}).press('Enter');
+  await nativeSubmit(pathways.getByRole('button',{name:'Promote to Structured',exact:true}));
+  if(!await pathways.getByRole('heading',{name:'Structured setup checklist'}).isVisible()||!await pathways.getByText('Owner pathway decision · Focused → Structured',{exact:true}).isVisible())throw Error('Focused promotion lost the checklist or the history entry');
+  if(await pathways.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Native pathway screens overflow a phone viewport');
+  await native.close();
+  if(errors.length)throw Error(errors.join('\n'));console.log('PASS: Structured lifecycle and evidence, accessible desktop and mobile tabs, and native Scratch completion, Focused verification and pathway promotion.');
  }catch(e){if(log)console.error(log);throw e;}finally{if(browser)await browser.close();server.kill();await new Promise(resolve=>server.exitCode!==null?resolve():server.once('exit',resolve));fs.rmSync(temporary,{recursive:true,force:true});}
 })().catch(e=>{console.error(e.stack||e.message);process.exitCode=1;});

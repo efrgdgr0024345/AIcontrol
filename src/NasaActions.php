@@ -36,7 +36,7 @@ final class NasaActions
                         if($kind==='tailoring'){$criteria=$_POST['criteria']??[];if(!is_array($criteria)||!array_is_list($criteria)||count($criteria)>8||array_filter($criteria,static fn($v)=>!is_string($v)))throw new \RuntimeException('Choose valid tailoring criteria.');$data['criteria']=$criteria;}
                         foreach(['likelihood','consequence','residual_likelihood','residual_consequence'] as $key)if(isset($_POST[$key]))$data[$key]=NasaStore::id(self::input($key));
                         foreach(['target','observed'] as $key)if(isset($_POST[$key])){$v=filter_var(self::input($key),FILTER_VALIDATE_FLOAT);if($v===false)throw new \RuntimeException('Use a finite numeric measurement.');$data[$key]=$v;}
-                        $s->saveRecord($id,$kind,self::input('item_key'),self::input('title'),self::input('content'),self::input('status'),$data,$version);break;
+                        $s->saveRecord($id,$kind,self::input('item_key'),self::input('title'),self::input('content'),self::input('status'),$data,$version,'owner',isset($_POST['revision'])?NasaStore::id(self::input('revision'),true):null);break;
                     case 'nasa_attach_provenance':
                         [$sourceKind,$sourceId,$runId]=self::selectedSource();$manual=[];foreach(['title','content','reference','method','scope','configuration_ref','limitations'] as $field)$manual[$field]=self::input('manual_'.$field);
                         $s->attachProvenance($id,self::input('kind'),self::input('item_key'),$version,$sourceKind,$sourceId,$runId,self::input('note'),$manual);break;
