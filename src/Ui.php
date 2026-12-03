@@ -1244,23 +1244,24 @@ document.addEventListener('submit', event => {
     if(action!=='research_stop'&&actionRequests){button.disabled=false;return;}
     if (action === 'research_stop') {halted=true;stopSerial++;snapshotRevision++;}
     const startedBeforeStop=stopSerial;
+    const resuming=action==='research_expand_pathway'||action==='research_resume';
     if (action === 'research_step' && !form.hasAttribute('data-map-focus')) { halted = false; advance(true); button.disabled = false; return; }
     if (action === 'research_learn') { root.querySelectorAll('[data-learn-followup], [data-learn-submit]').forEach(button => button.disabled = true); error('Explaining collected evidence… No web search.'); root.querySelector('[data-stop-control]').hidden = false; }
     actionRequests++;if(root){root.dataset.requestBusy='1';if(action==='research_stop')root.dataset.stopBusy='1';root.dispatchEvent(new Event('research:controls'));}
     try {
       const snapshot = await send(form);
-      if(action==='research_expand_pathway'&&startedBeforeStop!==stopSerial)return;
+      if(resuming&&startedBeforeStop!==stopSerial)return;
       if(action==='research_settings'){location.reload();return;}
       if (action === 'research_start') {
-        const url = new URL(form.getAttribute('action'), location.href); url.searchParams.set('project', snapshot.run.project_id); url.searchParams.set('run', snapshot.run.id); if(form.dataset.researchFromMap==='1')url.searchParams.set('map','1'); location.assign(url); return;
+        const url = new URL(form.getAttribute('action'), location.href); url.searchParams.set('project', snapshot.run.project_id); url.searchParams.set('run', snapshot.run.id); location.assign(url); return;
       }
       snapshotRevision++;render(snapshot); error('');
       if (action === 'research_continue' || (action==='research_living'&&form.elements.action.value==='research_lock_evidence') || form.hasAttribute('data-map-focus')) { halted = false; advance(); }
       return snapshot;
     } catch (failure) {
-      if(action==='research_expand_pathway'&&startedBeforeStop!==stopSerial)return;
+      if(resuming&&startedBeforeStop!==stopSerial)return;
       diagnosticFailure(action, failure); error(failure.message);
-      if(action==='research_expand_pathway')poll(true);
+      if(resuming)poll(true);
     }
     finally { actionRequests--;if(root){root.dataset.requestBusy=actionRequests?'1':'0';if(action==='research_stop')root.dataset.stopBusy='0';}button.disabled = false;if(livingSnapshot)renderLiving(livingSnapshot); root?.dispatchEvent(new Event('research:controls')); }
   }
@@ -1782,8 +1783,8 @@ window.AIcontrolResearchVoice = (() => {
   actions.append(screenButton('Continue planned search','step'),screenButton('Finish and freeze','finish','btn-primary'),screenButton('Review gaps once','repair'),screenButton('Project menu','menu'),screenButton('Details','details'),screenButton('Export for chatbot review','handover'),screenButton('List','list'));
   actions.querySelector('[data-map-screen-action=handover]').hidden=!document.querySelector('[data-research-handover]');
   const quickControls=el('div',undefined,'map-quick-controls');quickControls.setAttribute('role','group');quickControls.setAttribute('aria-label','Research and automatic growth');
-  const runToggle=screenButton('','start','map-compact-button');runToggle.dataset.mapRunToggle='1';runToggle.setAttribute('aria-label','Start research');runToggle.title='Start research';runToggle.disabled=true;
-  const runLabel=el('span','Start','map-control-label');runToggle.append(runLabel);
+  const runToggle=screenButton('','resume','map-compact-button');runToggle.dataset.mapRunToggle='1';runToggle.setAttribute('aria-label','Resume research');runToggle.title='Resume research';runToggle.disabled=true;
+  const runLabel=el('span','Resume','map-control-label');runToggle.append(runLabel);
   const stopButton=screenButton('','stop','map-compact-button');stopButton.append(el('span','Stop','map-control-label'));
   stopButton.hidden=true;stopButton.dataset.stopping='true';stopButton.setAttribute('aria-label','Stop research');stopButton.title='Stop research (Alt+S)';stopButton.setAttribute('aria-keyshortcuts','Alt+S');
   const autoGrow=el('button',undefined,'btn map-compact-button');autoGrow.type='button';autoGrow.dataset.mapAutoGrow='1';autoGrow.setAttribute('aria-label','Start automatic growth');autoGrow.setAttribute('aria-pressed','false');autoGrow.disabled=true;
@@ -1966,18 +1967,23 @@ window.AIcontrolResearchVoice = (() => {
     const idle=active&&snapshot.run.status==='running'&&!snapshot.run.busy_since&&!pending&&['exploring','verification_review'].includes(snapshot.run.phase),living=Number(snapshot.run.flow_version)>=2;
     const pathway=living&&snapshot.nodes.some(node=>String(node.id)===selected&&conceptTypes.includes(node.type));
     const canStop=active||pending;
-    const continuing=pathway&&(idle||!canStop);
-    const stopping=canStop&&!continuing;
-    const label=stopping?'Stop research':continuing?'Continue from selected pathway':'Start research';
+    const canExpand=pathway&&(idle||!canStop);
+    const stopping=canStop&&!canExpand;
+    const latest=!canStop&&living?snapshot.nodes.findLast(node=>node.status==='complete'&&conceptTypes.includes(node.type)):null;
+    const resumeNode=canExpand?selected:latest?.id;
+    const resumeDream=!canStop&&snapshot.run.status==='interrupted'&&snapshot.run.phase==='dream';
+    const label=stopping?'Stop research':canExpand?'Continue from selected pathway':'Resume research';
     const blocked=root.dataset.requestBusy==='1'||root.dataset.connected==='0'||growthState.busy||snapshot.budget?.remaining===0;
-    runToggle.dataset.mapScreenAction=stopping?'stop':continuing?'continue-pathway':'start';
-    runLabel.textContent=stopping?'Stop':continuing?'Continue':'Start';runToggle.setAttribute('aria-label',label);runToggle.title=stopping?label+' (Alt+S)':label;
+    runToggle.dataset.mapScreenAction=stopping?'stop':resumeNode?'continue-pathway':'resume';
+    runToggle.dataset.resumeNode=resumeNode??'';
+    runLabel.textContent=stopping?'Stop':'Continue';runToggle.setAttribute('aria-label',label);
+    runToggle.title=stopping?label+' (Alt+S)':latest&&!canExpand?`Resume from ${latest.title}`:!resumeNode&&!resumeDream?'No resumable step in this investigation':label;
     runToggle.dataset.stopping=String(stopping);
-    runToggle.disabled=stopping?root.dataset.stopBusy==='1':blocked||(continuing&&!activityVerified);
+    runToggle.disabled=stopping?root.dataset.stopBusy==='1':blocked||!activityVerified||(!resumeNode&&!resumeDream);
     if(stopping)runToggle.setAttribute('aria-keyshortcuts','Alt+S');else runToggle.removeAttribute('aria-keyshortcuts');
     stopButton.hidden=!canStop||stopping;stopButton.disabled=root.dataset.stopBusy==='1';
     const expand=map.querySelector('[data-branch-expand]');
-    if(expand){expand.hidden=!pathway;expand.disabled=!continuing||blocked||!activityVerified;}
+    if(expand){expand.hidden=!pathway;expand.disabled=!canExpand||blocked||!activityVerified;}
     autoGrow.disabled=!growthState.active&&(!living||!idle||!activityVerified||growthState.busy||root.dataset.requestBusy==='1'||root.dataset.connected==='0'||!growRounds.checkValidity()||snapshot.budget?.remaining===0);
     autoLabel.textContent=growthState.active?'Pause growth':'Auto-grow';autoGrow.setAttribute('aria-label',growthState.active?'Pause automatic growth':'Start automatic growth');autoGrow.setAttribute('aria-pressed',String(growthState.active));autoGrow.title=growthState.active?'Pause after the current growth request':!living?'Automatic growth is available in exploration-first runs':!idle?'Start research and wait for idle model exploration':'Run the chosen number of model-only growth rounds; no automatic web Evidence';growRounds.disabled=growthState.active;
     actions.querySelector('[data-map-screen-action=step]').hidden=!active||!!snapshot.run.busy_since||snapshot.run.phase!=='evidence';
@@ -1992,10 +1998,10 @@ window.AIcontrolResearchVoice = (() => {
     notification.textContent=notice;notification.setAttribute('aria-label',notice+' · Review research status');handle.dataset.state=snapshot.run.status;handle.title=active?'Research active · open controls to stop (Alt+S)':'Map controls and usage';
     heading.querySelector('span').textContent=`${reviewing()?'Review claims to continue':verificationReview?'Review verification findings · finish or review gaps':snapshot.run.status+' · '+snapshot.run.phase} · ${snapshot.run.token_input} in / ${snapshot.run.token_output} out tokens${snapshot.run.usage_unknown?' · some usage unknown':''}${snapshot.budget?' · '+snapshot.budget.remaining+'/'+(snapshot.budget.limit||10)+' requests remaining':''}`;
   }
-  function expandPathway(){
+  function expandPathway(nodeId=selected){
     const form=root.querySelector('[data-research-action=research_expand_pathway]');
-    if(collapsed.delete(selected))draw();
-    form.elements.node_id.value=selected;
+    if(collapsed.delete(String(nodeId)))draw();
+    form.elements.node_id.value=nodeId;
     form.requestSubmit();
   }
   function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
@@ -2006,9 +2012,8 @@ window.AIcontrolResearchVoice = (() => {
     if(action==='list'){showView('list');return;}
     if(action==='menu'){showView('list');const menu=document.querySelector('[data-project-menu]');menu.open=true;menu.querySelector('summary').focus();menu.scrollIntoView({block:'start'});return;}
     if(action==='details'){details(side.hidden);if(!side.hidden)closeSide.focus();return;}
-    if(action==='continue-pathway'){expandPathway();return;}
+    if(action==='continue-pathway'){expandPathway(runToggle.dataset.resumeNode);return;}
     const form=root.querySelector(`[data-research-action=research_${action}]`);
-    if(action==='start'&&form)form.dataset.researchFromMap='1';
     form?.requestSubmit();
   });
   map.addEventListener('keydown',event=>{

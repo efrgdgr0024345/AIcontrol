@@ -8,11 +8,17 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
  const server=spawn(php,['-S',`127.0.0.1:${port}`,'tests/fixtures/exploration_router.php'],{cwd:root,env,stdio:'ignore'});let browser;
  try{
   browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH||['/usr/bin/google-chrome','/usr/bin/chromium'].find(fs.existsSync),args:['--no-sandbox']});const context=await browser.newContext({viewport:{width:1440,height:1000},reducedMotion:'reduce'}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.goto(url+'?view=research&project=1&run=1&map=1');await page.waitForFunction(()=>document.querySelector('[data-investigation]')?.dataset.phase==='exploring');
+  const stopBeforeFirstStep=spawnSync(php,['-r',`require 'src/Vault.php';require 'src/AgentRunner.php';require 'src/Research.php';(new \\AIcontrol\\Investigation(getenv('AICONTROL_PRIVATE_DIR')))->stop(1);`],{cwd:root,env,encoding:'utf8'});
+  if(stopBeforeFirstStep.status)throw Error(stopBeforeFirstStep.stderr);
+  const mapUrl=url+'?view=research&project=1&run=1&map=1';
+  await page.goto(mapUrl);
+  await page.getByRole('button',{name:'Resume research',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('[data-investigation]')?.dataset.phase==='exploring');
   const read=async()=>{const run=await page.locator('[data-investigation]').getAttribute('data-run-id'),csrf=await page.locator('input[name=csrf]').first().inputValue();const r=await page.request.post(url+'?research_api=1',{form:{csrf,run_id:run,action:'research_status'}});return r.json();};
   const header=page.locator('.map-screen-header'),toggle=page.locator('[data-map-run-toggle]'),rounds=page.getByLabel('Automatic growth rounds',{exact:true});
   await header.getByRole('button',{name:'Stop research',exact:true}).waitFor();if(await toggle.count()!==1||await page.locator('.map-controls-tray').isVisible())throw Error('Compact controls are not available with the tray closed');
   const s0=await read(),startNodes=new Set(s0.nodes.map(n=>n.id)),anchor=String(s0.nodes.find(n=>n.type==='dream_claim').id),sent=[],manual=[];
+  if(Number(s0.run.id)!==1||page.url()!==mapUrl||s0.requests.length!==1||s0.requests[0].kind!=='dream')throw Error('Resuming the first step created a new run or an unexpected request');
   page.on('request',request=>{const data=new URLSearchParams();for(const [,name,value]of (request.postData()||'').matchAll(/name="([^"]+)"\r\n\r\n([^\r]*)/g))data.append(name,value);if(data.get('action')==='research_explore')sent.push(data);if(data.get('action')==='research_expand_pathway')manual.push(data);});
   const focus=async id=>{await page.locator('[data-map-controls]').click();await page.getByLabel('Find an idea or evidence card',{exact:true}).selectOption(String(id));await page.getByRole('button',{name:'Focus selected star',exact:true}).click();};
   const park=await page.request.post(url+'?research_api=1',{form:{csrf:await page.locator('input[name=csrf]').first().inputValue(),run_id:String(s0.run.id),action:'research_park','node_ids[]':anchor,park_reason:'Older interest to bring back into focus'}});if(!park.ok())throw Error('Could not park the focus fixture');await page.reload();await page.waitForFunction(()=>document.querySelector('[data-investigation]')?.dataset.phase==='exploring');
@@ -32,8 +38,8 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   await header.getByRole('button',{name:'Stop research',exact:true}).click();await page.waitForFunction(()=>document.querySelector('[data-investigation]')?.dataset.status==='interrupted');release();await fulfilled;await page.unroute('**/loader.php?**',route);await page.waitForTimeout(800);
   const stopped=await read();
   if(stopped.run.status!=='interrupted'||stopped.requests.filter(r=>r.kind==='model_explore').length!==8)throw Error('Stop dispatched another round or stale response reactivated the map');
-  const verifyContinuation=async(selected,before)=>{
-    const start=header.getByRole('button',{name:'Continue from selected pathway',exact:true});
+  const verifyContinuation=async(selected,before,label='Continue from selected pathway')=>{
+    const start=header.getByRole('button',{name:label,exact:true});
     await start.click();
     await page.waitForFunction(()=>document.querySelector('[data-investigation]').dataset.requestBusy==='0');
     const after=await read(),oldIds=new Set(before.nodes.map(n=>n.id));
@@ -67,9 +73,11 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   releasePathway();await pathwayDone;await page.unroute('**/loader.php?**',holdPathway);
   await page.waitForFunction(()=>document.querySelector('[data-investigation]').dataset.requestBusy==='0');
   if(await page.locator('[data-investigation]').getAttribute('data-status')!=='interrupted')throw Error('Late manual response reopened a stopped map');
-  // Selecting the project root still offers a fresh run after Stop.
-  await focus('root');await page.getByRole('button',{name:'Close details',exact:true}).click();
-  await toggle.click();await page.waitForFunction(old=>{const r=document.querySelector('[data-investigation]');return r?.dataset.phase==='exploring'&&r.dataset.status==='running'&&r.dataset.runId!==old;},String(grown.run.id));const fresh=await read();if(fresh.run.id===grown.run.id||fresh.requests.filter(r=>r.kind==='model_explore').length)throw Error('Start toggle did not start a fresh, manual run');
+  // Reopening the stopped map at the root resumes the last saved idea in the same run.
+  await page.reload();
+  const saved=await read(),lastIdea=saved.nodes.findLast(node=>node.type==='model_idea');
+  await verifyContinuation(String(lastIdea.id),saved,'Resume research');
+  if(page.url()!==mapUrl)throw Error('Resuming the root navigated away from the existing map');
   await page.setViewportSize({width:390,height:844});
   await audit();
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Compact map controls overflow mobile');
@@ -157,6 +165,6 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   await page.waitForFunction(()=>window.voiceFixture.sent.some(e=>e.response?.instructions?.includes('most useful of these new ideas')));
   await page.getByRole('button',{name:'End research voice chat'}).click();
   if(!await page.evaluate(()=>window.voiceFixture.stopped&&window.voiceFixture.closed))throw Error('Ending voice left the mic or call open');
-  if(errors.length)throw Error(errors.join('\n'));console.log('PASS: compact Start continues selected ideas in active and stopped runs, root Start, selected-path readability, automatic steering, Stop/stale response, no-retry and desktop/mobile axe, single ticker and simulated Realtime pathway control (synthetic research provider)');
+  if(errors.length)throw Error(errors.join('\n'));console.log('PASS: compact Play resumes the first step, the last saved idea, and selected pathways, selected-path readability, automatic steering, Stop/stale response, no-retry and desktop/mobile axe, single ticker and simulated Realtime pathway control (synthetic research provider)');
  }finally{if(browser)await browser.close();server.kill();await new Promise(resolve=>server.exitCode!==null?resolve():server.once('exit',resolve));fs.rmSync(tmp,{recursive:true,force:true});}
 })().catch(e=>{console.error(e.stack||e.message);process.exitCode=1;});

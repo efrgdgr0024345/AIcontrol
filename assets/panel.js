@@ -613,23 +613,24 @@ document.addEventListener('submit', event => {
     if(action!=='research_stop'&&actionRequests){button.disabled=false;return;}
     if (action === 'research_stop') {halted=true;stopSerial++;snapshotRevision++;}
     const startedBeforeStop=stopSerial;
+    const resuming=action==='research_expand_pathway'||action==='research_resume';
     if (action === 'research_step' && !form.hasAttribute('data-map-focus')) { halted = false; advance(true); button.disabled = false; return; }
     if (action === 'research_learn') { root.querySelectorAll('[data-learn-followup], [data-learn-submit]').forEach(button => button.disabled = true); error('Explaining collected evidence… No web search.'); root.querySelector('[data-stop-control]').hidden = false; }
     actionRequests++;if(root){root.dataset.requestBusy='1';if(action==='research_stop')root.dataset.stopBusy='1';root.dispatchEvent(new Event('research:controls'));}
     try {
       const snapshot = await send(form);
-      if(action==='research_expand_pathway'&&startedBeforeStop!==stopSerial)return;
+      if(resuming&&startedBeforeStop!==stopSerial)return;
       if(action==='research_settings'){location.reload();return;}
       if (action === 'research_start') {
-        const url = new URL(form.getAttribute('action'), location.href); url.searchParams.set('project', snapshot.run.project_id); url.searchParams.set('run', snapshot.run.id); if(form.dataset.researchFromMap==='1')url.searchParams.set('map','1'); location.assign(url); return;
+        const url = new URL(form.getAttribute('action'), location.href); url.searchParams.set('project', snapshot.run.project_id); url.searchParams.set('run', snapshot.run.id); location.assign(url); return;
       }
       snapshotRevision++;render(snapshot); error('');
       if (action === 'research_continue' || (action==='research_living'&&form.elements.action.value==='research_lock_evidence') || form.hasAttribute('data-map-focus')) { halted = false; advance(); }
       return snapshot;
     } catch (failure) {
-      if(action==='research_expand_pathway'&&startedBeforeStop!==stopSerial)return;
+      if(resuming&&startedBeforeStop!==stopSerial)return;
       diagnosticFailure(action, failure); error(failure.message);
-      if(action==='research_expand_pathway')poll(true);
+      if(resuming)poll(true);
     }
     finally { actionRequests--;if(root){root.dataset.requestBusy=actionRequests?'1':'0';if(action==='research_stop')root.dataset.stopBusy='0';}button.disabled = false;if(livingSnapshot)renderLiving(livingSnapshot); root?.dispatchEvent(new Event('research:controls')); }
   }

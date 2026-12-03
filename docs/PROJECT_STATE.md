@@ -1414,6 +1414,16 @@ accessibility, and growth over successive frames with stable existing stars
 and links. Phone coverage checks collisions, restored labels and edge
 placement. The fixtures use the synthetic provider.
 
+The map’s Play control continues the existing investigation. A selected idea
+still steers the next model-only step. On a stopped exploration map with no
+idea selected, Play grows the latest saved idea. A run stopped at its first
+Dream step can resume that step under the same run ID. Starting a separate
+investigation is an explicit action in Projects & settings.
+
+The Chromium regression opens a stopped map at its root, resumes from the
+last saved idea and checks that the run, URL, and saved nodes are retained.
+It also covers resuming a run stopped before its first provider request.
+
 
 ## Project Desk navigation and overview
 

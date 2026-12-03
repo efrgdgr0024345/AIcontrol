@@ -460,12 +460,25 @@ final class Investigation
     {
         return ProviderGate::run($this->directory,fn()=> $this->stepWork($id,$focusNode,$note));
     }
-    private function stepWork(int $id, ?int $focusNode = null, string $note = '', ?array $explore=null, bool $resumePathway=false): array
+    public function resumeDream(int $id): array
+    {
+        return ProviderGate::run($this->directory,fn()=> $this->stepWork($id,resumeDream:true));
+    }
+    private function stepWork(int $id, ?int $focusNode = null, string $note = '', ?array $explore=null, bool $resumePathway=false, bool $resumeDream=false): array
     {
         $this->credentials();
         if(strlen($note)>1000||!mb_check_encoding($note,'UTF-8')||($focusNode===null&&$note!==''))throw new RuntimeException('Invalid focus note.');
-        $job = $this->transaction(function () use ($id,$focusNode,$note,$explore,$resumePathway): ?array {
+        $job = $this->transaction(function () use ($id,$focusNode,$note,$explore,$resumePathway,$resumeDream): ?array {
             $run=$this->run($id);
+            if($resumeDream){
+                if($run['phase']!=='dream'||$run['status']!=='interrupted'||$run['busy']!==null){
+                    throw new RuntimeException('Only the stopped first research step can be resumed this way.');
+                }
+                $this->idle();$this->budget();
+                $this->execute("UPDATE research_runs SET status='running', finished_at=NULL, stop_reason='',
+                    evidence_frozen=0, verification_status='pending' WHERE id=?",[$id]);
+                $run=$this->run($id);
+            }
             if($explore!==null){
                 $this->livingNodes($id,$explore['ids'],true);
                 $this->livingNodes($id,$explore['interest_ids']??[],true);

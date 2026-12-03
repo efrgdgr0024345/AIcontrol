@@ -218,6 +218,9 @@ keeps the installed commit and last installation result. Installation checks bot
 components under the deployment lock before downloading. A loader-only release
 still goes through the checked installation flow.
 
+The Research map’s Play control resumes work within the current run. Starting
+a separate run requires the explicit Start new investigation action.
+
 Guided Systems defaults (2026-11-23): separate owner-chosen Systems passphrase,
 15-minute grants, five unlock admissions/ten minutes, Argon2id-wrapped master key
 and encrypted per-server SSH custody/records; public notes remain masked/readable.
