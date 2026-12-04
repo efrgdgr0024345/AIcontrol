@@ -10,7 +10,12 @@ namespace AIcontrol {
    foreach($body['input'] as $index=>$input){$embedding=array_fill(0,$body['dimensions'],0);$embedding[str_contains($input,'battery life')?1:0]=1;$items[]=['index'=>$index,'embedding'=>$embedding];}
    ($GLOBALS['exploration_options'][CURLOPT_WRITEFUNCTION])($h,json_encode(['model'=>$body['model'],'usage'=>['prompt_tokens'=>40],'data'=>array_reverse($items)]));return true;
   }
-  if(str_starts_with($body['input']??'','Saved concept context:')){if(isset($body['tools']))throw new \RuntimeException('Concept chat acquired tools');$value='Synthetic concept reply: inspect the practical trade-offs and assumptions for this selected idea.';}
+  if(str_starts_with($body['input']??'','Saved concept context:')){
+   if(isset($body['tools']))throw new \RuntimeException('Concept chat acquired tools');
+   preg_match('/\nCurrent turn ID: (\d+)\n/',$body['input'],$turn);
+   $value=['answer'=>'Synthetic concept reply: inspect the practical trade-offs and assumptions for this selected idea.',
+     'summary'=>[['text'=>'Compare travel costs for rural repair hubs.','speaker'=>'user','turn_id'=>(int)$turn[1]]]];
+  }
   elseif(isset($schema['core_claims']))$value=['core_claims'=>[['claim'=>'Local repair hubs could reduce material demand','uncertainty'=>'Throughput','confidence'=>'medium','verify'=>'Measure materials','priority'=>'high'],['claim'=>'Shared storage could extend battery life','uncertainty'=>'Cycling','confidence'=>'low','verify'=>'Measure lifetime','priority'=>'normal']],'competing_angles'=>['Demand reduction'],'least_confident'=>'Transferability','background_assumptions'=>['Available parts']];
   elseif(isset($schema['ideas'])){
    if(isset($body['tools']))throw new \RuntimeException('Model exploration acquired tools');

@@ -102,10 +102,11 @@ class StandaloneSmokeTest(unittest.TestCase):
 
             first_session = new_session()
 
-            def request(query="", fields=None, client=None):
+            def request(query="", fields=None, client=None, headers=None):
                 data = None if fields is None else urllib.parse.urlencode(fields).encode()
+                outgoing = urllib.request.Request(f"http://127.0.0.1:{port}/control/loader.php{query}", data=data, headers=headers or {})
                 try:
-                    result = (client or first_session).open(f"http://127.0.0.1:{port}/control/loader.php{query}", data=data, timeout=5)
+                    result = (client or first_session).open(outgoing, timeout=5)
                 except urllib.error.HTTPError as error:
                     result = error
                 with result:
@@ -148,6 +149,26 @@ class StandaloneSmokeTest(unittest.TestCase):
                 self.assertIn('.app-sidebar', page)
                 self.assertNotIn('href="/control/loader.php?asset=panel.css"', page)
                 self.assertIn('<script nonce="', page)
+                for session in sessions.glob("sess_*"):
+                    raw = session.read_text()
+                    if "pin_until|i:" in raw:
+                        session.write_text(re.sub(r"pin_until\|i:\d+;", "pin_until|i:1;", raw))
+                guest_status, _, guest_body = request("?view=research&research_api=1", {"action": "research_status"}, headers={"Accept": "application/json"})
+                self.assertEqual(guest_status, 401)
+                renewal = json.loads(guest_body)
+                self.assertTrue(renewal["pin_required"])
+                status, headers, body = request("?pin_api=1", {"pin_action": "login", "pin": "123456", "pin_csrf": renewal["pin_csrf"]})
+                self.assertEqual(status, 200)
+                self.assertIsNone(headers.get("Location"))
+                self.assertEqual(json.loads(body), {"signed_in": True})
+                status, _, body = request("?pin_api=1")
+                self.assertEqual(status, 200)
+                session_state = json.loads(body)
+                self.assertTrue(session_state["signed_in"])
+                self.assertRegex(session_state["csrf"], r"^[a-f0-9]{64}$")
+                status, _, body = request("?view=research&research_api=1", {"action": "research_status", "run_id": "999", "csrf": session_state["csrf"]}, headers={"Accept": "application/json"})
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(body)["error"], "Research run is unavailable.")
                 self.assertEqual(request("?asset=panel.css")[0], 200)
                 self.assertEqual(json.loads(request("?health=1")[2])["scope"], "metadata_panel_only")
                 self.assertIn("Check GitHub", request("?installer=1")[2])

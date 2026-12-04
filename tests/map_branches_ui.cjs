@@ -2,7 +2,7 @@
 const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=require('path'),net=require('net');const {spawn,spawnSync}=require('child_process');
 (async()=>{
  const root=path.resolve(__dirname,'..'),php=process.env.PHP_BINARY||'php',tmp=fs.mkdtempSync(path.join(os.tmpdir(),'aicontrol-living-')),home=path.join(tmp,'private');
- const env={...process.env,AICONTROL_PRIVATE_DIR:home,AICONTROL_LOCAL_DEV:'1',AICONTROL_PIN_VERIFIED:'1',AICONTROL_OPENAI_API_KEY:'synthetic-only',AICONTROL_RESEARCH_HOURLY_LIMIT:'30'};
+ const env={...process.env,AICONTROL_PRIVATE_DIR:home,AICONTROL_LOCAL_DEV:'1',AICONTROL_PIN_VERIFIED:'1',AICONTROL_PIN_REFRESH:'1',AICONTROL_OPENAI_API_KEY:'synthetic-only',AICONTROL_RESEARCH_HOURLY_LIMIT:'30'};
  const setup=spawnSync(php,['bin/setup.php','--access-mode=local','--private-dir='+home,'--public-root='+root],{cwd:root,env,encoding:'utf8'});if(setup.status)throw Error(setup.stderr);
  const seed=spawnSync(php,['-r',`require 'src/Vault.php';require 'src/AgentRunner.php';require 'src/Research.php';$r=new \\AIcontrol\\Research(getenv('AICONTROL_PRIVATE_DIR'));$r->create('Living map fixture','How might repair expand our options?');`],{cwd:root,env,encoding:'utf8'});if(seed.status)throw Error(seed.stderr);
  const port=await new Promise(r=>{const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});const url=`http://127.0.0.1:${port}/loader.php`;
@@ -38,8 +38,30 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   await page.locator(`[data-map-node="${a}"] .map-node-button`).click();await page.locator('[data-map-inspector]').waitFor({state:'visible'});
   await page.locator('[data-concept-chat-toggle]').click();await page.getByLabel('Your question',{exact:true}).fill('FIRST-BRANCH-QUESTION: explain this idea simply.');
   await page.getByRole('button',{name:'Ask about this concept',exact:true}).click();await page.locator('.map-conversation-turn').getByText(/Synthetic concept reply/).waitFor();
+  const thread=page.locator('.map-conversation-thread');
+  await thread.evaluate(node=>node.style.maxHeight='60px');
+  await page.locator('[data-concept-chat-toggle]').click();await page.locator('[data-concept-chat-toggle]').click();
+  const atBottom=node=>node.scrollHeight>node.clientHeight&&node.scrollHeight-node.scrollTop-node.clientHeight<2;
+  if(!await thread.evaluate(atBottom))throw Error('Opening chat did not scroll to the latest reply');
+  await page.getByLabel('Your question',{exact:true}).fill('What travel condition should we test?');
+  await page.getByRole('button',{name:'Ask about this concept',exact:true}).click();
+  await page.locator('.map-conversation-turn').nth(1).getByText(/Synthetic concept reply/).waitFor();
+  if(!await thread.evaluate(atBottom))throw Error('The chat did not follow a new reply');
+  await page.getByText('What we learned in chat',{exact:true}).click();
+  await page.getByRole('button',{name:'You · View exchange',exact:true}).click();
+  if(!await thread.locator('[data-chat-turn]').last().evaluate(turn=>turn===document.activeElement))throw Error('Summary source did not focus its exchange');
+  await page.getByRole('button',{name:'Edit summary'}).click();await page.getByLabel('Point 1').fill('Compare fuel costs on the same rural route.');
+  const editResponse=page.waitForResponse(response=>(response.request().postData()||'').includes('research_edit_chat_summary'),{timeout:6000});
+  await page.getByRole('button',{name:'Save summary'}).click();
+  const edited=await editResponse;if(!edited.ok())throw Error('Summary edit was rejected: '+(await edited.text()));
+  await page.locator('.map-chat-summary li').filter({hasText:'Compare fuel costs on the same rural route.'}).waitFor();
+  if(!await page.getByLabel('Use chat summary').isChecked())throw Error('Expansion did not offer to include the saved summary');
   await page.locator('[data-branch-back]').click();await rows.nth(1).click();if((await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION'))throw Error('Thread leaked across concepts');
   await page.getByLabel('Your question',{exact:true}).fill('Draft for second concept');await page.locator('[data-branch-back]').click();await rows.nth(0).click();if(!(await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION'))throw Error('Saved thread lost');
+  await page.getByRole('button',{name:'Previous branch',exact:true}).click();
+  if(await page.getByLabel('Your question',{exact:true}).inputValue()!=='Draft for second concept'||await page.getByLabel('Use chat summary').isVisible())throw Error('Previous branch lost its draft or showed another branch’s summary');
+  await page.getByRole('button',{name:'Next branch',exact:true}).click();
+  if(!await page.getByLabel('Use chat summary').isVisible())throw Error('Next branch did not restore its chat summary');
   await page.locator('[data-branch-back]').click();await rows.nth(1).click();if(await page.getByLabel('Your question',{exact:true}).inputValue()!=='Draft for second concept')throw Error('Switching lost draft');
   await page.locator('[data-branch-back]').click();await page.getByLabel('Search branches',{exact:true}).fill('no-such-concept');if(await rows.count())throw Error('Search did not filter');await page.getByLabel('Search branches',{exact:true}).fill('');
   await page.emulateMedia({reducedMotion:'no-preference'});
@@ -72,7 +94,10 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
       observer.observe(world,{subtree:true,attributes:true,attributeFilter:['data-map-arriving']});
     });
   },a);
+  await page.getByLabel('Use chat summary').uncheck();
+  const optedOut=page.waitForRequest(request=>(request.postData()||'').includes('research_expand_pathway'));
   await page.getByRole('button',{name:'Expand this pathway',exact:true}).click();
+  if(!/name="use_chat_summary"\r\n\r\n0\r\n/.test((await optedOut).postData()))throw Error('Unchecked chat summary was sent to expansion');
   await page.waitForFunction(()=>document.querySelectorAll('[data-branch-id]').length>2);
   const motion=await page.evaluate(()=>Promise.race([window.branchMotion,new Promise((_,reject)=>setTimeout(()=>reject(Error('Growth never transitioned')),5000))]));
   if(motion.initialOpacity>=.2||!motion.fromParent||motion.travelled<15||motion.visibleFrames<3||!motion.existingStarsStable||!motion.existingLinksStable)
@@ -148,6 +173,28 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   await page.getByRole('button',{name:'Turn off indexing'}).click();
   await page.getByText('Idea indexing is off for this project.',{exact:true}).waitFor();
   await page.reload();await list.locator(`[data-branch-id="${a}"]`).waitFor();await list.locator(`[data-branch-id="${a}"]`).click();await page.locator('[data-concept-chat-toggle]').click();await page.locator('.map-conversation-turn').getByText(/FIRST-BRANCH-QUESTION/).waitFor();
+  const pinFixture='734219';let locked=true,logins=0;
+  const pinRoute=async route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    const correct=(route.request().postData()||'').includes(pinFixture);
+    if(correct)locked=false;logins++;
+    await route.fulfill({status:correct?200:401,json:correct?{signed_in:true}:{pin_required:true,pin_csrf:'fixture-token',error:'Incorrect PIN.'}});
+  };
+  const progressRoute=route=>locked&&route.request().postData()?.includes('research_status')
+    ? route.fulfill({status:401,json:{pin_required:true,pin_csrf:'fixture-token'}}):route.continue();
+  const draft=page.getByLabel('Your question',{exact:true});await draft.fill('Keep this unsent draft.');
+  await page.evaluate(()=>{window.expiryDocument=document.querySelector('[data-investigation]');});
+  const mapUrl=page.url();
+  await page.route('**/loader.php?pin_api=1',pinRoute);
+  await page.route('**/loader.php?view=research&research_api=1',progressRoute);
+  const pinDialog=page.getByRole('dialog',{name:'Your session expired',exact:true});
+  await pinDialog.waitFor();await pinDialog.getByLabel('PIN',{exact:true}).fill('000000');
+  await pinDialog.getByRole('button',{name:'Sign in',exact:true}).click();await pinDialog.getByText('Incorrect PIN.',{exact:true}).waitFor();
+  await pinDialog.getByLabel('PIN',{exact:true}).fill(pinFixture);await pinDialog.getByRole('button',{name:'Sign in',exact:true}).click();await pinDialog.waitFor({state:'hidden'});
+  if(logins!==2||await draft.inputValue()!=='Keep this unsent draft.'||page.url()!==mapUrl||
+    !await page.evaluate(()=>window.expiryDocument===document.querySelector('[data-investigation]')))
+    throw Error('PIN sign-in replaced the map or lost the draft');
+  await page.unroute('**/loader.php?pin_api=1',pinRoute);await page.unroute('**/loader.php?view=research&research_api=1',progressRoute);
   const audit=async()=>{await page.waitForTimeout(500);await page.evaluate(require('axe-core').source);const issues=await page.evaluate(async()=>(await axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa','wcag22aa']}})).violations.map(v=>({id:v.id,nodes:v.nodes.map(n=>n.target)})));if(issues.length)throw Error(JSON.stringify(issues));};
   await audit();fs.mkdirSync(path.join(root,'test-artifacts'),{recursive:true});await page.screenshot({path:path.join(root,'test-artifacts','ui-branch-reading-chat-desktop.png')});
   await page.locator('[data-branch-back]').click();await page.screenshot({path:path.join(root,'test-artifacts','ui-branch-list-desktop.png')});
@@ -197,6 +244,6 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   if(!await page.getByRole('dialog',{name:'Full screen research map'}).isVisible()||await page.locator('#map-star-help').isVisible())
     throw Error('Escape closed the map instead of its guide');
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Branch view overflows mobile');if(errors.length)throw Error(errors.join('\n'));
-  console.log('PASS: visible pathway controls, smooth growth, stable positions and links, inline questions and phone label collisions; semantic grouping, chat isolation, desktop/mobile axe and keyboard return (synthetic provider)');
+  console.log('PASS: branch navigation, editable chat summary with linked exchanges, chat scrolling, in-place PIN renewal, growth, grouping, and desktop/mobile axe (synthetic provider and browser PIN fixture)');
  }finally{if(browser)await browser.close();server.kill();await new Promise(r=>server.exitCode!==null?r():server.once('exit',r));fs.rmSync(tmp,{recursive:true,force:true});}
 })().catch(e=>{console.error(e.stack||e.message);process.exitCode=1;});

@@ -14,6 +14,9 @@
 6. Open the panel. Later visits use the same PIN for both panel and updater.
    A PIN session lasts thirty minutes. Use **PIN session / Lock panel** to lock it.
 
+An open Research map prompts for the existing PIN when its session expires.
+Signing in through the dialog keeps the map and any unsent chat draft open.
+
 On an installed site, **Check GitHub** reports **You’re up to date** when both
 the workspace and public loader match the checked release.
 

@@ -1392,6 +1392,8 @@ body.research-map-open { overflow:hidden; }
 .map-reader-bar { position:sticky; top:0; z-index:2; display:flex; justify-content:space-between; align-items:center; gap:8px; margin:0 calc(-1*var(--reader-inset)) 12px; padding:5px 9px 5px 12px; background:#1c202a; border-bottom:1px solid var(--map-line); }
 .mindmap .map-reader-bar .btn { display:inline-flex; align-items:center; justify-content:center; margin:0; color:var(--map-copy); background:transparent; border:0; border-radius:8px; height:40px; }
 .mindmap .map-reader-bar .btn:hover { background:#303849; }
+.map-reader-nav { display:flex; align-items:center; gap:2px; }
+.mindmap .map-reader-bar .map-reader-arrow { width:32px; min-width:32px; padding:0; font-size:.9rem; }
 .mindmap .map-reader-bar .map-inspector-close { position:static; float:none; width:40px; font-size:1.25rem; }
 .map-concept-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:14px; }
 .map-concept-actions .btn { margin:0; min-height:38px; padding:6px 9px; border-radius:8px; }
@@ -1427,6 +1429,16 @@ body.research-map-open { overflow:hidden; }
 .map-conversation-turn p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; }
 .map-concept-conversation label { display:block; margin-bottom:7px; }
 .map-concept-conversation form { border:0; padding-top:6px; }
+.map-use-chat-summary { display:flex; align-items:center; gap:6px; min-height:38px; font-size:.8rem; }
+.mindmap .map-chat-summary { border-block:1px solid var(--map-line); margin-block:12px; padding:4px 0; font-size:.85rem; }
+.map-chat-summary summary { color:var(--map-copy); padding:9px 0; cursor:pointer; }
+.map-chat-summary li { margin-bottom:8px; overflow-wrap:anywhere; }
+.mindmap .map-chat-summary .btn-sm { display:inline-block; margin:2px 0 2px 6px; color:var(--map-highlight); }
+.map-chat-summary form label { display:block; margin:12px 0; }
+.research-pin-dialog { width:min(400px,calc(100% - 32px)); max-height:calc(100% - 32px); padding:24px; border:1px solid #ccc7dc; border-radius:16px; background:#fff; color:#302750; box-shadow:0 12px 40px #0005; }
+.research-pin-dialog::backdrop { background:#111522b8; }
+.research-pin-dialog h2 { font-size:1.3rem; margin-bottom:8px; }
+.research-pin-dialog form .btn { width:100%; margin-top:14px; }
 @media(max-width:1120px) {
  .map-screen-header .map-control-label { display:none; }
 }

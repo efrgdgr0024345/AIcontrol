@@ -817,6 +817,7 @@ document.addEventListener('submit', event => {
   const root = document.querySelector('[data-investigation]');
   const csrf = () => root?.querySelector('input[name=csrf]')?.value || document.querySelector('input[name=csrf]')?.value || '';
   function diagnosticFailure(stage, failure) {
+    if(failure.pinRequired)return;
     const payload = new FormData();
     payload.set('action', 'diagnostic_client'); payload.set('csrf', csrf());
     payload.set('stage', stage); payload.set('run_id', root?.dataset.runId || '0');
@@ -824,7 +825,7 @@ document.addEventListener('submit', event => {
     for (const field of ['http_status','content_type','redirected','response_path','error_kind']) payload.set(field, String(failure.diagnostics?.[field] ?? (field === 'error_kind' ? (failure instanceof TypeError ? 'network_error' : 'client_error') : '')).slice(0,160));
     fetch(root?.dataset.entry || location.pathname, {method:'POST',body:payload,credentials:'same-origin'}).catch(() => {});
   }
-  async function researchResponse(response, stage) {
+  async function researchResponse(response, stage, generation) {
     const contentType = response.headers.get('content-type') || '';
     const details = {http_status:response.status, content_type:contentType, redirected:response.redirected,
       response_path:new URL(response.url || location.href, location.href).pathname};
@@ -836,6 +837,10 @@ document.addEventListener('submit', event => {
     let data;
     try { data = await response.json(); } catch { throw fail(`${stage} returned invalid JSON`, 'invalid_json'); }
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw fail(`${stage} returned an invalid response`, 'invalid_shape');
+    if(root&&response.status===401&&data.pin_required===true){
+      if(generation===pinGeneration)lockForPin(data.pin_csrf);
+      const failure=new Error('Enter your PIN to continue.');failure.pinRequired=true;throw failure;
+    }
     showBudget(data.budget);
     if (data.budget && root) root.dispatchEvent(new CustomEvent('research:budget',{detail:data.budget}));
     if (!response.ok || data.error) throw fail(data.error || `${stage} failed`, 'http_error');
@@ -848,6 +853,66 @@ document.addEventListener('submit', event => {
     if (className) node.className = className;
     return node;
   };
+  let pinDialog,pinPrompt,pinForm,pinToken,pinInput,pinMessage,pinFocus,pinLocked=false,pinChecking=false,pinGeneration=0,haltedBeforePin=false;
+  const pinUrl=()=>new URL((root.dataset.entry||location.pathname)+'?pin_api=1',location.href);
+  async function checkPin(){
+    if(pinChecking||pinLocked||document.hidden)return;
+    pinChecking=true;const generation=pinGeneration;
+    try{
+      const response=await fetch(pinUrl(),{cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'}});
+      const data=await response.json();
+      if(generation!==pinGeneration||pinLocked)return;
+      if(response.status===401&&data.pin_required===true)lockForPin(data.pin_csrf);
+      if(response.ok&&data.signed_in)refreshResearchCsrf(data.csrf);
+    }catch{/* Research requests still report connection failures. */}
+    finally{pinChecking=false;}
+  }
+  function refreshResearchCsrf(value){
+    if(typeof value==='string'&&/^[a-f0-9]{64}$/.test(value))document.querySelectorAll('input[name=csrf]').forEach(input=>input.value=value);
+  }
+  function lockForPin(token){
+    if(pinLocked)return;
+    pinLocked=true;pinFocus=document.activeElement;haltedBeforePin=halted;halted=true;
+    cancelGrowth('Automatic growth paused. Sign in to continue.');
+    root.dispatchEvent(new Event('research:pin-locked'));
+    error('Enter your PIN to continue.');
+    if(!pinDialog){
+      pinDialog=element('dialog',undefined,'research-pin-dialog');
+      pinDialog.setAttribute('aria-labelledby','research-pin-title');pinDialog.setAttribute('aria-describedby','research-pin-copy');
+      const title=element('h2','Your session expired');title.id='research-pin-title';
+      const copy=element('p','Enter your PIN to return to this research map.');copy.id='research-pin-copy';
+      pinForm=element('form');pinForm.method='post';pinForm.action=pinUrl().href;
+      pinToken=element('input');pinToken.type='hidden';pinToken.name='pin_csrf';
+      const action=element('input');action.type='hidden';action.name='pin_action';action.value='login';
+      const label=element('label','PIN','form-label');label.htmlFor='research-pin';
+      pinInput=element('input',undefined,'form-control');pinInput.id=label.htmlFor;pinInput.name='pin';pinInput.type='password';pinInput.inputMode='numeric';pinInput.pattern='[0-9]{6,12}';pinInput.minLength=6;pinInput.maxLength=12;pinInput.autocomplete='current-password';pinInput.required=true;
+      pinMessage=element('p','','research-error');pinMessage.setAttribute('role','alert');pinMessage.hidden=true;
+      pinPrompt=element('button','Sign in','btn btn-primary');pinPrompt.type='submit';
+      pinForm.append(action,pinToken,label,pinInput,pinMessage,pinPrompt);pinDialog.append(title,copy,pinForm);document.body.append(pinDialog);
+      pinDialog.addEventListener('cancel',event=>event.preventDefault());
+      pinForm.addEventListener('submit',unlockResearch);
+    }
+    pinMessage.hidden=true;pinMessage.textContent='';pinToken.value=token||'';pinDialog.showModal();pinInput.focus();
+  }
+  async function unlockResearch(event){
+    event.preventDefault();
+    if(pinPrompt.disabled)return;
+    const payload=new FormData(pinForm);pinInput.value='';pinPrompt.disabled=true;pinMessage.hidden=true;
+    try{
+      const response=await fetch(pinUrl(),{method:'POST',body:payload,credentials:'same-origin',headers:{Accept:'application/json'}});
+      const data=await response.json();
+      if(data.pin_csrf)pinToken.value=data.pin_csrf;
+      if(!response.ok||!data.signed_in)throw new Error(data.error||'Sign in again to continue.');
+      const session=await fetch(pinUrl(),{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
+      const status=await session.json();
+      if(status.pin_csrf)pinToken.value=status.pin_csrf;
+      if(!session.ok||!status.signed_in||!status.csrf)throw new Error('Could not restore the research session. Try signing in again.');
+      refreshResearchCsrf(status.csrf);pinGeneration++;pinLocked=false;halted=haltedBeforePin;pinDialog.close();
+      if(pinFocus?.isConnected)pinFocus.focus({preventScroll:true});
+      error('');poll(true);
+    }catch(failure){pinMessage.textContent=failure instanceof SyntaxError?'Could not reach the sign-in service. Try again.':failure.message;pinMessage.hidden=false;pinInput.focus();}
+    finally{pinPrompt.disabled=false;}
+  }
   function error(message) {
     const node = root?.querySelector('[data-research-error]') || document.querySelector('[data-request-error]');
     if (node) node.textContent = message;
@@ -1179,37 +1244,39 @@ document.addEventListener('submit', event => {
     root.dispatchEvent(new CustomEvent('research:snapshot', {detail:snapshot}));
   }
   async function send(form) {
+    const generation=pinGeneration;
     const destination = new URL(form.getAttribute('action') || location.href, location.href);
     destination.searchParams.set('research_api', '1');
     const payload = new FormData(form);
     if (form.dataset.researchAction === 'research_continue') payload.set('selection_explicit', '1');
     const response = await fetch(destination, {method: 'POST', body: payload, credentials: 'same-origin', headers: {'Accept': 'application/json'}});
-    const data = await researchResponse(response, 'Research request');
+    const data = await researchResponse(response, 'Research request',generation);
     if (!response.ok || data.error) throw new Error(data.error || 'Research request failed. Inspect the saved state before continuing.');
     return data;
   }
   async function advance(manual = false) {
-    if (!root || stepping || halted || root.dataset.status !== 'running' || root.dataset.busy === '1' || root.dataset.review === '1' || ['verification_review','exploring'].includes(root.dataset.phase)) return;
+    if (!root || pinLocked || stepping || halted || root.dataset.status !== 'running' || root.dataset.busy === '1' || root.dataset.review === '1' || ['verification_review','exploring'].includes(root.dataset.phase)) return;
     if (!manual && root.dataset.phase === 'evidence' && root.dataset.autoSearch !== '1') return;
     const form = root.querySelector('[data-research-action=research_step]');
+    const generation=pinGeneration;
     stepping = true;
-    try { render(await send(form)); }
+    try { const result=await send(form);if(!pinLocked&&generation===pinGeneration)render(result); }
     catch (failure) { diagnosticFailure('phase', failure); halted = true; error(failure.message); }
     finally { stepping = false; }
     if (!halted && root.dataset.status === 'running') setTimeout(advance, 200);
   }
   async function poll(force = false) {
-    if (!root || polling) return;
+    if (!root || pinLocked || polling) return;
     const pending = !root.querySelector('[data-stop-control]').hidden;
     if (!force && !['pending', 'running'].includes(root.dataset.status) && !pending && !actionRequests) return;
     polling = true;
-    const revision=snapshotRevision;
+    const revision=snapshotRevision,generation=pinGeneration;
     try {
       const url = new URL(root.dataset.entry, location.href); url.searchParams.set('view', 'research'); url.searchParams.set('research_api', '1');
       const payload = new FormData(); payload.set('action', 'research_status'); payload.set('csrf', csrf()); payload.set('run_id', root.dataset.runId);
       const response = await fetch(url, {method:'POST',body:payload,credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json'}});
-      const data = await researchResponse(response, 'Progress check');
-      if(revision!==snapshotRevision)return;
+      const data = await researchResponse(response, 'Progress check',generation);
+      if(revision!==snapshotRevision||generation!==pinGeneration||pinLocked)return;
       root.dataset.lastContact=String(Date.now());render(data);
       if (!halted) advance();
     } catch (failure) { diagnosticFailure('poll', failure); halted = true; error(failure.message); }
@@ -1240,30 +1307,35 @@ document.addEventListener('submit', event => {
     const form=root.querySelector('[data-research-action=research_expand_pathway]');
     const before=new Set(livingSnapshot.nodes.map(n=>String(n.id)));
     form.elements.node_id.value=String(nodeId);
+    form.elements.use_chat_summary.value='0';
     const after=await submitResearch(form);
     const added=after?.nodes.filter(n=>growthTypes.has(n.type)&&!before.has(String(n.id)))||[];
     resolve(after ? {title:node.title, added:added.length, status:after.run.status} :
       {error:'Expansion did not complete. Check the saved map before trying again.'});
   });
   async function submitResearch(form, submitter) {
+    if(pinLocked)return;
     const action = form.dataset.researchAction;
     const button = submitter || form.querySelector('button:not([type=button])'); button.disabled = true;
     if(growthBatch)cancelGrowth(action==='research_stop'?'Automatic growth stopped.':'Automatic growth paused for a manual action.');
     if(action!=='research_stop'&&actionRequests){button.disabled=false;return;}
     if (action === 'research_stop') {halted=true;stopSerial++;snapshotRevision++;}
     const startedBeforeStop=stopSerial;
+    const pathway=action==='research_expand_pathway'?form.elements.node_id.value:null;
+    const generation=pinGeneration;
     const resuming=action==='research_expand_pathway'||action==='research_resume';
     if (action === 'research_step' && !form.hasAttribute('data-map-focus')) { halted = false; advance(true); button.disabled = false; return; }
     if (action === 'research_learn') { root.querySelectorAll('[data-learn-followup], [data-learn-submit]').forEach(button => button.disabled = true); error('Explaining collected evidence… No web search.'); root.querySelector('[data-stop-control]').hidden = false; }
     actionRequests++;if(root){root.dataset.requestBusy='1';if(action==='research_stop')root.dataset.stopBusy='1';root.dispatchEvent(new Event('research:controls'));}
     try {
       const snapshot = await send(form);
-      if(resuming&&startedBeforeStop!==stopSerial)return;
+      if(pinLocked||generation!==pinGeneration||(resuming&&startedBeforeStop!==stopSerial))return;
       if(action==='research_settings'){location.reload();return;}
       if (action === 'research_start') {
         const url = new URL(form.getAttribute('action'), location.href); url.searchParams.set('project', snapshot.run.project_id); url.searchParams.set('run', snapshot.run.id); location.assign(url); return;
       }
       snapshotRevision++;render(snapshot); error('');
+      if(pathway)root.dispatchEvent(new CustomEvent('research:pathway-expanded',{detail:pathway}));
       if (action === 'research_continue' || (action==='research_living'&&form.elements.action.value==='research_lock_evidence') || form.hasAttribute('data-map-focus')) { halted = false; advance(); }
       return snapshot;
     } catch (failure) {
@@ -1304,6 +1376,11 @@ document.addEventListener('submit', event => {
       link.setAttribute('aria-current', 'page');
     }));
     setInterval(poll, 1500);
+    if(root.hasAttribute('data-research-pin-refresh')){
+      setInterval(checkPin,15000);
+      document.addEventListener('visibilitychange',checkPin);
+      window.addEventListener('focus',checkPin);
+    }
     poll(true);
   }
 })();
@@ -2010,6 +2087,8 @@ window.AIcontrolResearchVoice = (() => {
     const form=root.querySelector('[data-research-action=research_expand_pathway]');
     if(collapsed.delete(String(nodeId)))draw();
     form.elements.node_id.value=nodeId;
+    const summary=map.querySelector('[data-use-chat-summary]');
+    form.elements.use_chat_summary.value=String(nodeId)===selected&&summary?.checked?'1':'0';
     form.requestSubmit();
   }
   function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
@@ -2665,6 +2744,7 @@ window.AIcontrolResearchVoice = (() => {
     if(next){event.preventDefault();const reading=!side.hidden;inspect(next.id);if(!reading)details(false);const target=world.querySelector(`[data-map-node="${next.id}"] button`);if(target&&!target.disabled&&!target.closest('[hidden]'))target.focus({preventScroll:true});else{pendingKeyboardFocus=next.id;viewport.focus({preventScroll:true});}}
   });
   root.addEventListener('research:contact',()=>{if(!activityVerified&&snapshot){activityVerified=true;updateActivity();renderCamera(camera.getState());screenControls();}});
+  root.addEventListener('research:pin-locked',()=>voice?.stop?.());
   root.addEventListener('research:snapshot',event=>{
     const wasByMeaning=byMeaning();
     activityVerified=true;const incoming=event.detail,oldFocus=snapshot?.nodes.find(n=>String(n.id)===selected),newFocus=incoming.nodes?.find(n=>String(n.id)===selected);
@@ -2705,6 +2785,8 @@ window.AIcontrolResearchVoice = (() => {
  const make=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
  const side=map.querySelector('[data-map-inspector]'),content=side.querySelector('[data-map-inspector-content]');
  let snapshot=null,selected='',verified=true,listStamp='',lastQuery='',threadStamp='',lastTrigger=null,pendingDraft=null;
+ let summaryStamp='',historyIndex=-1,traversing=false;
+ const history=[];
  const drafts=new Map();
  const browser=make('aside',undefined,'map-branch-browser');browser.setAttribute('aria-label','Branches');browser.dataset.branchBrowser='1';
  const heading=make('div',undefined,'map-branch-heading');heading.append(make('h2','Branches'));const count=make('span');count.setAttribute('role','status');heading.append(count);
@@ -2712,15 +2794,25 @@ window.AIcontrolResearchVoice = (() => {
  const list=make('ul',undefined,'map-branch-list');list.dataset.branchList='1';const empty=make('p','Research ideas will appear here.','map-branch-empty');
  browser.append(heading,search,list,empty);map.append(browser);
  const readerBar=make('div',undefined,'map-reader-bar');
- const back=make('button','‹ Branches','btn');back.type='button';back.dataset.branchBack='1';
+ const back=make('button','Branches','btn');back.type='button';back.dataset.branchBack='1';
+ const readerNav=make('div',undefined,'map-reader-nav');
+ const historyButton=(text,label,offset)=>{
+  const button=make('button',text,'btn map-reader-arrow');button.type='button';button.setAttribute('aria-label',label);button.title=label;button.disabled=true;
+  button.addEventListener('click',()=>{traversing=true;historyIndex+=offset;try{select(history[historyIndex],null,false);}finally{traversing=false;}});
+  return button;
+ };
+ const previous=historyButton('←','Previous branch',-1),next=historyButton('→','Next branch',1);
+ readerNav.append(back,previous,next);
  const closeButton=side.querySelector('.map-inspector-close');
- readerBar.append(back,closeButton);side.prepend(readerBar);
+ readerBar.append(readerNav,closeButton);side.prepend(readerBar);
  const actions=make('div',undefined,'map-concept-actions');actions.setAttribute('role','group');actions.setAttribute('aria-label','Idea actions');
  const expand=make('button','Expand this pathway','btn btn-primary');expand.type='button';expand.dataset.branchExpand='1';expand.title='Generate new ideas under this pathway';expand.disabled=true;expand.hidden=true;
  const branchToggle=side.querySelector('[data-map-toggle-branch]');
  const chat=make('button',undefined,'btn btn-outline-secondary map-concept-chat-toggle');chat.type='button';chat.dataset.conceptChatToggle='1';chat.setAttribute('aria-label','Chat about this concept');chat.setAttribute('aria-expanded','false');chat.setAttribute('aria-controls','map-concept-conversation');
  const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');icon.setAttribute('viewBox','0 0 24 24');icon.setAttribute('aria-hidden','true');const path=document.createElementNS(icon.namespaceURI,'path');path.setAttribute('d','M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2ZM7 9h10M7 13h7');icon.append(path);chat.append(icon,'Chat');
- actions.append(chat,expand,branchToggle);side.insertBefore(actions,content);const problem=side.querySelector('.map-request-error')||make('p','','map-request-error');problem.hidden=true;problem.setAttribute('role','alert');side.insertBefore(problem,content);
+ const useSummary=make('label',undefined,'map-use-chat-summary');useSummary.hidden=true;
+ const includeSummary=make('input');includeSummary.type='checkbox';includeSummary.dataset.useChatSummary='1';useSummary.append(includeSummary,' Use chat summary');
+ actions.append(chat,expand,useSummary,branchToggle);side.insertBefore(actions,content);const problem=side.querySelector('.map-request-error')||make('p','','map-request-error');problem.hidden=true;problem.setAttribute('role','alert');side.insertBefore(problem,content);
  const advanced=make('details',undefined,'map-concept-advanced');advanced.dataset.mapAdvanced='1';advanced.append(make('summary','More options · layers, evidence and priority'));
  for(const child of [...side.children])if(child!==content&&child!==actions&&child!==problem&&child!==readerBar)advanced.append(child);
  side.append(advanced);
@@ -2731,11 +2823,18 @@ window.AIcontrolResearchVoice = (() => {
  for(const [name,value]of Object.entries({action:'research_concept_chat',csrf:root.querySelector('input[name=csrf]')?.value||'',run_id:root.dataset.runId||'',node_id:''})){const input=make('input');input.type='hidden';input.name=name;input.value=value;form.append(input);}
  const label=make('label','Your question');label.htmlFor='map-concept-question';const question=make('textarea',undefined,'form-control');question.id=label.htmlFor;question.name='question';question.rows=3;question.maxLength=2000;question.required=true;question.placeholder='What does this idea mean for the project?';
  const send=make('button','Ask about this concept','btn btn-primary');send.type='submit';send.disabled=true;const help=make('p','','map-conversation-note');help.setAttribute('role','status');form.append(label,question,send,help);conversation.append(thread,form);side.insertBefore(conversation,advanced);
+ const summary=make('details',undefined,'map-chat-summary');summary.hidden=true;
+ summary.append(make('summary','What we learned in chat'));side.insertBefore(summary,conversation);
+ const summaryBody=make('div');summary.append(summaryBody);
  function close(){map.dispatchEvent(new Event('research:close-concept'));(lastTrigger?.isConnected?lastTrigger:(list.querySelector(`[data-branch-id="${selected}"]`)||search))?.focus({preventScroll:true});}
  back.addEventListener('click',close);side.querySelector('.map-inspector-close')?.addEventListener('click',()=>list.querySelector(`[data-branch-id="${selected}"]`)?.focus({preventScroll:true}));
- function openChat(){conversation.hidden=!conversation.hidden;chat.setAttribute('aria-expanded',String(!conversation.hidden));if(!conversation.hidden){renderThread();question.focus({preventScroll:true});conversation.scrollIntoView({block:'nearest'});}}
- chat.addEventListener('click',openChat);
- function select(id,trigger){lastTrigger=trigger;map.dispatchEvent(new CustomEvent('research:inspect-concept',{detail:{nodeId:id}}));const title=content.querySelector('h3');if(title){title.tabIndex=-1;title.focus({preventScroll:true});}}
+ function scrollToLatest(){thread.scrollTop=thread.scrollHeight;}
+ function setChatOpen(open){conversation.hidden=!open;chat.setAttribute('aria-expanded',String(open));if(open){renderThread();scrollToLatest();}}
+ chat.addEventListener('click',()=>{setChatOpen(conversation.hidden);if(!conversation.hidden){question.focus({preventScroll:true});form.scrollIntoView({block:'nearest'});}});
+ function select(id,trigger,focusTitle=true){
+  lastTrigger=trigger;map.dispatchEvent(new CustomEvent('research:inspect-concept',{detail:{nodeId:id}}));const title=content.querySelector('h3');
+  if(focusTitle&&title){title.tabIndex=-1;title.focus({preventScroll:true});}
+ }
  function renderList(){
   if(!snapshot)return;const all=snapshot.nodes.filter(n=>types.has(n.type));const query=search.value.trim().toLocaleLowerCase();
   const suggestions=snapshot.branch_questions||{},outliers=new Set((snapshot.semantic?.outliers||[]).map(String));
@@ -2791,14 +2890,44 @@ window.AIcontrolResearchVoice = (() => {
   for(const button of list.querySelectorAll('[data-branch-id]'))button.setAttribute('aria-current',button.dataset.branchId===selected?'true':'false');
   count.textContent=query?`${filtered.length} of ${all.length}`:`${all.length} ${all.length===1?'idea':'ideas'}`;count.title=query?'Matching ideas; parent branches are shown for context.':'Saved ideas';empty.hidden=filtered.length>0;empty.textContent=query?'No matching branches. Try another word.':'Research ideas will appear here.';
  }
+ function chatNotes(){
+  return (snapshot?.nodes||[]).filter(n=>{if(n.type!=='learn'||String(n.parent_id)!==selected)return false;try{return JSON.parse(n.data_json).kind==='concept_chat';}catch{return false;}});
+ }
  function renderThread(){
-  if(!snapshot)return;const notes=snapshot.nodes.filter(n=>{if(n.type!=='learn'||String(n.parent_id)!==selected)return false;try{return JSON.parse(n.data_json).kind==='concept_chat';}catch{return false;}});
+  if(!snapshot)return;const notes=chatNotes();
+  const scroll=thread.scrollTop,follow=!threadStamp||thread.scrollHeight-thread.clientHeight-scroll<32;
   const stamp=JSON.stringify([selected,notes.map(n=>[n.id,n.status,n.content])]);if(stamp===threadStamp)return;threadStamp=stamp;thread.replaceChildren();
   if(!notes.length)thread.append(make('p','Start a conversation about this idea.'));
-  for(const note of notes){const saved=JSON.parse(note.data_json),turn=make('article',undefined,'map-conversation-turn');turn.append(make('strong','You'),make('p',saved.question),make('strong',note.status==='complete'?'AI response':'AI response · '+note.status));
+  for(const note of notes){const saved=JSON.parse(note.data_json),turn=make('article',undefined,'map-conversation-turn');turn.dataset.chatTurn=String(note.id);turn.tabIndex=-1;turn.append(make('strong','You'),make('p',saved.question),make('strong',note.status==='complete'?'AI response':'AI response · '+note.status));
    const prefix='Question: '+saved.question+'\n\n';turn.append(make('p',note.content.startsWith(prefix)?note.content.slice(prefix.length):(note.content||'Waiting for a response…')));thread.append(turn);
-   if(note.status==='complete'&&pendingDraft?.id===selected&&pendingDraft.text===saved.question){if(question.value===pendingDraft.text){question.value='';drafts.delete(selected);}pendingDraft=null;}
+   if(note.status==='complete'&&pendingDraft?.id===selected&&Number(note.id)>pendingDraft.lastTurn&&pendingDraft.text===saved.question){if(question.value.trim()===pendingDraft.text){question.value='';drafts.delete(selected);}pendingDraft=null;}
   }
+  if(follow)scrollToLatest();else thread.scrollTop=scroll;
+ }
+ function renderSummary(){
+  const notes=chatNotes(),latest=notes.findLast(note=>note.status==='complete'&&Array.isArray(JSON.parse(note.data_json).summary));
+  const data=latest&&JSON.parse(latest.data_json),points=data?.summary||[];
+  const stamp=JSON.stringify([selected,latest?.id,points,data?.summary_revision]);
+  if(stamp===summaryStamp)return;
+  summaryStamp=stamp;summary.hidden=!points.length;useSummary.hidden=!points.length||Number(snapshot?.run.flow_version)<2;
+  includeSummary.checked=!!points.length;summaryBody.replaceChildren();
+  if(!points.length)return;
+  const editor=make('form');editor.method='post';editor.setAttribute('action',form.getAttribute('action'));editor.dataset.researchAction='research_edit_chat_summary';editor.hidden=true;
+  for(const [name,value] of Object.entries({action:'research_edit_chat_summary',csrf:form.elements.csrf.value,run_id:snapshot.run.id,node_id:selected,turn_id:latest.id,summary_revision:data.summary_revision??0})){
+   const input=make('input');input.type='hidden';input.name=name;input.value=value;editor.append(input);
+  }
+  const list=make('ul');
+  for(const [index,point] of points.entries()){
+   const row=make('li',point.text),speaker={user:'You',model:'AI suggestion',researcher:'Your edit'}[point.speaker];
+   const source=make('button',speaker+' · View exchange','btn btn-sm');source.type='button';
+   source.addEventListener('click',()=>{setChatOpen(true);const turn=thread.querySelector(`[data-chat-turn="${point.turn_id}"]`);turn?.scrollIntoView({block:'nearest'});turn?.focus({preventScroll:true});});
+   row.append(source);list.append(row);
+   const label=make('label',`Point ${index+1}`),input=make('textarea',undefined,'form-control');input.name='summary_points[]';input.rows=2;input.maxLength=240;input.value=point.text;label.append(input);editor.append(label);
+  }
+  const edit=make('button','Edit summary','btn btn-sm'),save=make('button','Save summary','btn btn-primary btn-sm');
+  edit.type='button';save.type='submit';editor.append(make('p','Clear a point to remove it.','map-conversation-note'),save);
+  edit.addEventListener('click',()=>{editor.hidden=!editor.hidden;edit.textContent=editor.hidden?'Edit summary':'Close editor';if(!editor.hidden)editor.querySelector('textarea').focus();});
+  summaryBody.append(list,edit,editor);
  }
  function updateControls(){
   if(!snapshot)return;const n=snapshot.nodes.find(n=>String(n.id)===selected),valid=!!n&&types.has(n.type),busy=snapshot.run.busy_since!=null||snapshot.requests.some(r=>r.status==='pending')||root.dataset.requestBusy==='1';
@@ -2808,9 +2937,21 @@ window.AIcontrolResearchVoice = (() => {
   send.disabled=!valid||busy||!capacity||!verified||phaseBlocked;
   help.textContent=!valid?'Select a concept first.':!verified?'Reconnect before asking another question.':!capacity?'Check the provider connection and remaining request budget.':busy||phaseBlocked?'Wait for the current research request.':'Uses one model request within the project budget. No web search; no automatic retry.';
  }
- search.addEventListener('input',renderList);question.addEventListener('input',()=>drafts.set(selected,question.value));form.addEventListener('submit',()=>{pendingDraft={id:selected,text:question.value};});
- map.addEventListener('research:concept-selected',event=>{const id=String(event.detail.nodeId);if(id!==selected){if(selected)drafts.set(selected,question.value);selected=id;question.value=drafts.get(id)||'';threadStamp='';}queueMicrotask(()=>{renderList();renderThread();updateControls();});});
- root.addEventListener('research:snapshot',event=>{snapshot=event.detail;verified=true;renderList();renderThread();updateControls();});
+ search.addEventListener('input',renderList);question.addEventListener('input',()=>drafts.set(selected,question.value));form.addEventListener('submit',()=>{pendingDraft={id:selected,text:question.value.trim(),lastTurn:Number(chatNotes().at(-1)?.id||0)};scrollToLatest();});
+ map.addEventListener('research:concept-selected',event=>{
+  const id=String(event.detail.nodeId);
+  if(id!==selected){
+   if(selected)drafts.set(selected,question.value);
+   selected=id;question.value=drafts.get(id)||'';threadStamp='';summary.open=false;
+   if(!traversing&&snapshot?.nodes.some(node=>String(node.id)===id&&types.has(node.type))&&history[historyIndex]!==id){
+    history.splice(historyIndex+1);history.push(id);historyIndex=history.length-1;
+   }
+  }
+  previous.disabled=historyIndex<=0;next.disabled=historyIndex<0||historyIndex>=history.length-1;
+  queueMicrotask(()=>{renderList();renderThread();renderSummary();updateControls();});
+ });
+ root.addEventListener('research:snapshot',event=>{snapshot=event.detail;verified=true;renderList();renderThread();renderSummary();updateControls();});
+ root.addEventListener('research:pathway-expanded',event=>{if(event.detail===selected&&!useSummary.hidden)includeSummary.checked=true;});
  root.addEventListener('research:controls',updateControls);root.addEventListener('research:error',event=>{const message=String(event.detail||'');problem.textContent=message;problem.hidden=!message;if(message)verified=false;updateControls();});root.addEventListener('research:contact',()=>{verified=true;updateControls();});
 })();
 
@@ -4810,6 +4951,8 @@ body.research-map-open { overflow:hidden; }
 .map-reader-bar { position:sticky; top:0; z-index:2; display:flex; justify-content:space-between; align-items:center; gap:8px; margin:0 calc(-1*var(--reader-inset)) 12px; padding:5px 9px 5px 12px; background:#1c202a; border-bottom:1px solid var(--map-line); }
 .mindmap .map-reader-bar .btn { display:inline-flex; align-items:center; justify-content:center; margin:0; color:var(--map-copy); background:transparent; border:0; border-radius:8px; height:40px; }
 .mindmap .map-reader-bar .btn:hover { background:#303849; }
+.map-reader-nav { display:flex; align-items:center; gap:2px; }
+.mindmap .map-reader-bar .map-reader-arrow { width:32px; min-width:32px; padding:0; font-size:.9rem; }
 .mindmap .map-reader-bar .map-inspector-close { position:static; float:none; width:40px; font-size:1.25rem; }
 .map-concept-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:14px; }
 .map-concept-actions .btn { margin:0; min-height:38px; padding:6px 9px; border-radius:8px; }
@@ -4845,6 +4988,16 @@ body.research-map-open { overflow:hidden; }
 .map-conversation-turn p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; }
 .map-concept-conversation label { display:block; margin-bottom:7px; }
 .map-concept-conversation form { border:0; padding-top:6px; }
+.map-use-chat-summary { display:flex; align-items:center; gap:6px; min-height:38px; font-size:.8rem; }
+.mindmap .map-chat-summary { border-block:1px solid var(--map-line); margin-block:12px; padding:4px 0; font-size:.85rem; }
+.map-chat-summary summary { color:var(--map-copy); padding:9px 0; cursor:pointer; }
+.map-chat-summary li { margin-bottom:8px; overflow-wrap:anywhere; }
+.mindmap .map-chat-summary .btn-sm { display:inline-block; margin:2px 0 2px 6px; color:var(--map-highlight); }
+.map-chat-summary form label { display:block; margin:12px 0; }
+.research-pin-dialog { width:min(400px,calc(100% - 32px)); max-height:calc(100% - 32px); padding:24px; border:1px solid #ccc7dc; border-radius:16px; background:#fff; color:#302750; box-shadow:0 12px 40px #0005; }
+.research-pin-dialog::backdrop { background:#111522b8; }
+.research-pin-dialog h2 { font-size:1.3rem; margin-bottom:8px; }
+.research-pin-dialog form .btn { width:100%; margin-top:14px; }
 @media(max-width:1120px) {
  .map-screen-header .map-control-label { display:none; }
 }
@@ -5416,6 +5569,7 @@ final class AIcontrolPin
 
     public static function gate(string $entry, string $marker, bool $secure): ?array
     {
+        $pinApi = ($_GET['pin_api'] ?? '') === '1';
         session_name('aicontrol_pin');
         ini_set('session.use_strict_mode', '1');
         ini_set('session.use_only_cookies', '1');
@@ -5445,6 +5599,12 @@ final class AIcontrolPin
         }
         $error = '';
         $saved = false;
+        $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+        if ($pinApi && $method !== 'GET' && ($method !== 'POST' || ($_POST['pin_action'] ?? '') !== 'login')) {
+            self::json(['error' => 'Use the existing PIN to continue.'], 400);
+            session_write_close();
+            return null;
+        }
         if (isset($_POST['pin_action'])) {
             $field = static fn(string $name): string => is_string($_POST[$name] ?? null) ? $_POST[$name] : '';
             if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 4096 || !hash_equals($_SESSION['pin_csrf'], $field('pin_csrf'))) {
@@ -5512,6 +5672,10 @@ final class AIcontrolPin
                         $_SESSION = ['pin_csrf' => bin2hex(random_bytes(32)), 'pin_identity' => hash('sha256', $state['hash']), 'pin_until' => time() + 1800];
                         AIcontrolInstaller::jsonFile($record['directory'] . '/auth.json', $state);
                         session_write_close();
+                        if ($pinApi) {
+                            self::json(['signed_in' => true]);
+                            return null;
+                        }
                         header('Location: ' . $entry, true, 303);
                         return null;
                     } else {
@@ -5532,8 +5696,20 @@ final class AIcontrolPin
                 $error = 'PIN setup is already complete. Sign in with the existing PIN.';
             }
         }
-        if (!$saved && $record !== null && ($_SESSION['pin_until'] ?? 0) > time()
-            && hash_equals(hash('sha256', $record['state']['hash']), $_SESSION['pin_identity'] ?? '')) {
+        $authenticated = !$saved && $record !== null && ($_SESSION['pin_until'] ?? 0) > time()
+            && hash_equals(hash('sha256', $record['state']['hash']), $_SESSION['pin_identity'] ?? '');
+        if ($pinApi && (!$authenticated || $error !== '')) {
+            if ($record === null) {
+                self::json(['error' => 'Set up the workspace PIN first.'], 409);
+            } else {
+                self::json(['pin_required' => true, 'pin_csrf' => $_SESSION['pin_csrf'],
+                    'error' => $error === 'Form expired. Reload and try again.' ? 'Try entering your PIN again.' : $error],
+                    $error === '' ? 401 : (int) http_response_code());
+            }
+            session_write_close();
+            return null;
+        }
+        if ($authenticated) {
             if (($_GET['pin'] ?? '') === 'manage') {
                 $escape = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                 header('Content-Type: text/html; charset=utf-8');
@@ -5547,6 +5723,11 @@ final class AIcontrolPin
             session_write_close();
             session_id(''); // Installer/panel sessions must not reuse and overwrite the PIN session file.
             return $result;
+        }
+        if ($record !== null && ($_GET['research_api'] ?? '') === '1' && str_contains($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json')) {
+            self::json(['pin_required' => true, 'pin_csrf' => $_SESSION['pin_csrf']], 401);
+            session_write_close();
+            return null;
         }
         $escape = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         header('Content-Type: text/html; charset=utf-8');
@@ -5569,6 +5750,13 @@ final class AIcontrolPin
         AIcontrolUi::end();
         session_write_close();
         return null;
+    }
+
+    public static function json(array $data, int $status = 200): void
+    {
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode($data, JSON_THROW_ON_ERROR);
     }
 }
 
@@ -6330,11 +6518,17 @@ try {
             putenv('AICONTROL_INSTALLED_SHA=' . $current['sha']);
             putenv('AICONTROL_UPDATE_STATUS_URL=' . $entry . '?update_api=status');
             putenv('AICONTROL_PIN_VERIFIED=1');
+            putenv('AICONTROL_PIN_REFRESH=1');
             require $release . '/app.php';
             return;
         }
         flock($lock, LOCK_UN);
         fclose($lock);
+    }
+
+    if (($_GET['pin_api'] ?? '') === '1') {
+        AIcontrolPin::json(['signed_in' => true]);
+        return;
     }
 
     session_name('aicontrol_installer');

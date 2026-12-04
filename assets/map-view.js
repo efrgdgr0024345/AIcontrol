@@ -282,6 +282,8 @@
     const form=root.querySelector('[data-research-action=research_expand_pathway]');
     if(collapsed.delete(String(nodeId)))draw();
     form.elements.node_id.value=nodeId;
+    const summary=map.querySelector('[data-use-chat-summary]');
+    form.elements.use_chat_summary.value=String(nodeId)===selected&&summary?.checked?'1':'0';
     form.requestSubmit();
   }
   function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
@@ -937,6 +939,7 @@
     if(next){event.preventDefault();const reading=!side.hidden;inspect(next.id);if(!reading)details(false);const target=world.querySelector(`[data-map-node="${next.id}"] button`);if(target&&!target.disabled&&!target.closest('[hidden]'))target.focus({preventScroll:true});else{pendingKeyboardFocus=next.id;viewport.focus({preventScroll:true});}}
   });
   root.addEventListener('research:contact',()=>{if(!activityVerified&&snapshot){activityVerified=true;updateActivity();renderCamera(camera.getState());screenControls();}});
+  root.addEventListener('research:pin-locked',()=>voice?.stop?.());
   root.addEventListener('research:snapshot',event=>{
     const wasByMeaning=byMeaning();
     activityVerified=true;const incoming=event.detail,oldFocus=snapshot?.nodes.find(n=>String(n.id)===selected),newFocus=incoming.nodes?.find(n=>String(n.id)===selected);

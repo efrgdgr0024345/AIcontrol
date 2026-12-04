@@ -221,6 +221,14 @@ still goes through the checked installation flow.
 The Research map’s Play control resumes work within the current run. Starting
 a separate run requires the explicit Start new investigation action.
 
+The Research map can renew an expired owner PIN session in place using the
+same PIN verifier, rate limit, and session rotation as the sign-in page.
+Research status is refreshed after renewal through the current page.
+
+Manual pathway expansion can use up to three attributed and editable points
+from typed chat on the selected idea. The chat model updates the points in
+the same request as its normal reply.
+
 Guided Systems defaults (2026-11-23): separate owner-chosen Systems passphrase,
 15-minute grants, five unlock admissions/ten minutes, Argon2id-wrapped master key
 and encrypted per-server SSH custody/records; public notes remain masked/readable.

@@ -178,6 +178,7 @@ document.addEventListener('submit', event => {
   const root = document.querySelector('[data-investigation]');
   const csrf = () => root?.querySelector('input[name=csrf]')?.value || document.querySelector('input[name=csrf]')?.value || '';
   function diagnosticFailure(stage, failure) {
+    if(failure.pinRequired)return;
     const payload = new FormData();
     payload.set('action', 'diagnostic_client'); payload.set('csrf', csrf());
     payload.set('stage', stage); payload.set('run_id', root?.dataset.runId || '0');
@@ -185,7 +186,7 @@ document.addEventListener('submit', event => {
     for (const field of ['http_status','content_type','redirected','response_path','error_kind']) payload.set(field, String(failure.diagnostics?.[field] ?? (field === 'error_kind' ? (failure instanceof TypeError ? 'network_error' : 'client_error') : '')).slice(0,160));
     fetch(root?.dataset.entry || location.pathname, {method:'POST',body:payload,credentials:'same-origin'}).catch(() => {});
   }
-  async function researchResponse(response, stage) {
+  async function researchResponse(response, stage, generation) {
     const contentType = response.headers.get('content-type') || '';
     const details = {http_status:response.status, content_type:contentType, redirected:response.redirected,
       response_path:new URL(response.url || location.href, location.href).pathname};
@@ -197,6 +198,10 @@ document.addEventListener('submit', event => {
     let data;
     try { data = await response.json(); } catch { throw fail(`${stage} returned invalid JSON`, 'invalid_json'); }
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw fail(`${stage} returned an invalid response`, 'invalid_shape');
+    if(root&&response.status===401&&data.pin_required===true){
+      if(generation===pinGeneration)lockForPin(data.pin_csrf);
+      const failure=new Error('Enter your PIN to continue.');failure.pinRequired=true;throw failure;
+    }
     showBudget(data.budget);
     if (data.budget && root) root.dispatchEvent(new CustomEvent('research:budget',{detail:data.budget}));
     if (!response.ok || data.error) throw fail(data.error || `${stage} failed`, 'http_error');
@@ -209,6 +214,66 @@ document.addEventListener('submit', event => {
     if (className) node.className = className;
     return node;
   };
+  let pinDialog,pinPrompt,pinForm,pinToken,pinInput,pinMessage,pinFocus,pinLocked=false,pinChecking=false,pinGeneration=0,haltedBeforePin=false;
+  const pinUrl=()=>new URL((root.dataset.entry||location.pathname)+'?pin_api=1',location.href);
+  async function checkPin(){
+    if(pinChecking||pinLocked||document.hidden)return;
+    pinChecking=true;const generation=pinGeneration;
+    try{
+      const response=await fetch(pinUrl(),{cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'}});
+      const data=await response.json();
+      if(generation!==pinGeneration||pinLocked)return;
+      if(response.status===401&&data.pin_required===true)lockForPin(data.pin_csrf);
+      if(response.ok&&data.signed_in)refreshResearchCsrf(data.csrf);
+    }catch{/* Research requests still report connection failures. */}
+    finally{pinChecking=false;}
+  }
+  function refreshResearchCsrf(value){
+    if(typeof value==='string'&&/^[a-f0-9]{64}$/.test(value))document.querySelectorAll('input[name=csrf]').forEach(input=>input.value=value);
+  }
+  function lockForPin(token){
+    if(pinLocked)return;
+    pinLocked=true;pinFocus=document.activeElement;haltedBeforePin=halted;halted=true;
+    cancelGrowth('Automatic growth paused. Sign in to continue.');
+    root.dispatchEvent(new Event('research:pin-locked'));
+    error('Enter your PIN to continue.');
+    if(!pinDialog){
+      pinDialog=element('dialog',undefined,'research-pin-dialog');
+      pinDialog.setAttribute('aria-labelledby','research-pin-title');pinDialog.setAttribute('aria-describedby','research-pin-copy');
+      const title=element('h2','Your session expired');title.id='research-pin-title';
+      const copy=element('p','Enter your PIN to return to this research map.');copy.id='research-pin-copy';
+      pinForm=element('form');pinForm.method='post';pinForm.action=pinUrl().href;
+      pinToken=element('input');pinToken.type='hidden';pinToken.name='pin_csrf';
+      const action=element('input');action.type='hidden';action.name='pin_action';action.value='login';
+      const label=element('label','PIN','form-label');label.htmlFor='research-pin';
+      pinInput=element('input',undefined,'form-control');pinInput.id=label.htmlFor;pinInput.name='pin';pinInput.type='password';pinInput.inputMode='numeric';pinInput.pattern='[0-9]{6,12}';pinInput.minLength=6;pinInput.maxLength=12;pinInput.autocomplete='current-password';pinInput.required=true;
+      pinMessage=element('p','','research-error');pinMessage.setAttribute('role','alert');pinMessage.hidden=true;
+      pinPrompt=element('button','Sign in','btn btn-primary');pinPrompt.type='submit';
+      pinForm.append(action,pinToken,label,pinInput,pinMessage,pinPrompt);pinDialog.append(title,copy,pinForm);document.body.append(pinDialog);
+      pinDialog.addEventListener('cancel',event=>event.preventDefault());
+      pinForm.addEventListener('submit',unlockResearch);
+    }
+    pinMessage.hidden=true;pinMessage.textContent='';pinToken.value=token||'';pinDialog.showModal();pinInput.focus();
+  }
+  async function unlockResearch(event){
+    event.preventDefault();
+    if(pinPrompt.disabled)return;
+    const payload=new FormData(pinForm);pinInput.value='';pinPrompt.disabled=true;pinMessage.hidden=true;
+    try{
+      const response=await fetch(pinUrl(),{method:'POST',body:payload,credentials:'same-origin',headers:{Accept:'application/json'}});
+      const data=await response.json();
+      if(data.pin_csrf)pinToken.value=data.pin_csrf;
+      if(!response.ok||!data.signed_in)throw new Error(data.error||'Sign in again to continue.');
+      const session=await fetch(pinUrl(),{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
+      const status=await session.json();
+      if(status.pin_csrf)pinToken.value=status.pin_csrf;
+      if(!session.ok||!status.signed_in||!status.csrf)throw new Error('Could not restore the research session. Try signing in again.');
+      refreshResearchCsrf(status.csrf);pinGeneration++;pinLocked=false;halted=haltedBeforePin;pinDialog.close();
+      if(pinFocus?.isConnected)pinFocus.focus({preventScroll:true});
+      error('');poll(true);
+    }catch(failure){pinMessage.textContent=failure instanceof SyntaxError?'Could not reach the sign-in service. Try again.':failure.message;pinMessage.hidden=false;pinInput.focus();}
+    finally{pinPrompt.disabled=false;}
+  }
   function error(message) {
     const node = root?.querySelector('[data-research-error]') || document.querySelector('[data-request-error]');
     if (node) node.textContent = message;
@@ -540,37 +605,39 @@ document.addEventListener('submit', event => {
     root.dispatchEvent(new CustomEvent('research:snapshot', {detail:snapshot}));
   }
   async function send(form) {
+    const generation=pinGeneration;
     const destination = new URL(form.getAttribute('action') || location.href, location.href);
     destination.searchParams.set('research_api', '1');
     const payload = new FormData(form);
     if (form.dataset.researchAction === 'research_continue') payload.set('selection_explicit', '1');
     const response = await fetch(destination, {method: 'POST', body: payload, credentials: 'same-origin', headers: {'Accept': 'application/json'}});
-    const data = await researchResponse(response, 'Research request');
+    const data = await researchResponse(response, 'Research request',generation);
     if (!response.ok || data.error) throw new Error(data.error || 'Research request failed. Inspect the saved state before continuing.');
     return data;
   }
   async function advance(manual = false) {
-    if (!root || stepping || halted || root.dataset.status !== 'running' || root.dataset.busy === '1' || root.dataset.review === '1' || ['verification_review','exploring'].includes(root.dataset.phase)) return;
+    if (!root || pinLocked || stepping || halted || root.dataset.status !== 'running' || root.dataset.busy === '1' || root.dataset.review === '1' || ['verification_review','exploring'].includes(root.dataset.phase)) return;
     if (!manual && root.dataset.phase === 'evidence' && root.dataset.autoSearch !== '1') return;
     const form = root.querySelector('[data-research-action=research_step]');
+    const generation=pinGeneration;
     stepping = true;
-    try { render(await send(form)); }
+    try { const result=await send(form);if(!pinLocked&&generation===pinGeneration)render(result); }
     catch (failure) { diagnosticFailure('phase', failure); halted = true; error(failure.message); }
     finally { stepping = false; }
     if (!halted && root.dataset.status === 'running') setTimeout(advance, 200);
   }
   async function poll(force = false) {
-    if (!root || polling) return;
+    if (!root || pinLocked || polling) return;
     const pending = !root.querySelector('[data-stop-control]').hidden;
     if (!force && !['pending', 'running'].includes(root.dataset.status) && !pending && !actionRequests) return;
     polling = true;
-    const revision=snapshotRevision;
+    const revision=snapshotRevision,generation=pinGeneration;
     try {
       const url = new URL(root.dataset.entry, location.href); url.searchParams.set('view', 'research'); url.searchParams.set('research_api', '1');
       const payload = new FormData(); payload.set('action', 'research_status'); payload.set('csrf', csrf()); payload.set('run_id', root.dataset.runId);
       const response = await fetch(url, {method:'POST',body:payload,credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json'}});
-      const data = await researchResponse(response, 'Progress check');
-      if(revision!==snapshotRevision)return;
+      const data = await researchResponse(response, 'Progress check',generation);
+      if(revision!==snapshotRevision||generation!==pinGeneration||pinLocked)return;
       root.dataset.lastContact=String(Date.now());render(data);
       if (!halted) advance();
     } catch (failure) { diagnosticFailure('poll', failure); halted = true; error(failure.message); }
@@ -601,30 +668,35 @@ document.addEventListener('submit', event => {
     const form=root.querySelector('[data-research-action=research_expand_pathway]');
     const before=new Set(livingSnapshot.nodes.map(n=>String(n.id)));
     form.elements.node_id.value=String(nodeId);
+    form.elements.use_chat_summary.value='0';
     const after=await submitResearch(form);
     const added=after?.nodes.filter(n=>growthTypes.has(n.type)&&!before.has(String(n.id)))||[];
     resolve(after ? {title:node.title, added:added.length, status:after.run.status} :
       {error:'Expansion did not complete. Check the saved map before trying again.'});
   });
   async function submitResearch(form, submitter) {
+    if(pinLocked)return;
     const action = form.dataset.researchAction;
     const button = submitter || form.querySelector('button:not([type=button])'); button.disabled = true;
     if(growthBatch)cancelGrowth(action==='research_stop'?'Automatic growth stopped.':'Automatic growth paused for a manual action.');
     if(action!=='research_stop'&&actionRequests){button.disabled=false;return;}
     if (action === 'research_stop') {halted=true;stopSerial++;snapshotRevision++;}
     const startedBeforeStop=stopSerial;
+    const pathway=action==='research_expand_pathway'?form.elements.node_id.value:null;
+    const generation=pinGeneration;
     const resuming=action==='research_expand_pathway'||action==='research_resume';
     if (action === 'research_step' && !form.hasAttribute('data-map-focus')) { halted = false; advance(true); button.disabled = false; return; }
     if (action === 'research_learn') { root.querySelectorAll('[data-learn-followup], [data-learn-submit]').forEach(button => button.disabled = true); error('Explaining collected evidence… No web search.'); root.querySelector('[data-stop-control]').hidden = false; }
     actionRequests++;if(root){root.dataset.requestBusy='1';if(action==='research_stop')root.dataset.stopBusy='1';root.dispatchEvent(new Event('research:controls'));}
     try {
       const snapshot = await send(form);
-      if(resuming&&startedBeforeStop!==stopSerial)return;
+      if(pinLocked||generation!==pinGeneration||(resuming&&startedBeforeStop!==stopSerial))return;
       if(action==='research_settings'){location.reload();return;}
       if (action === 'research_start') {
         const url = new URL(form.getAttribute('action'), location.href); url.searchParams.set('project', snapshot.run.project_id); url.searchParams.set('run', snapshot.run.id); location.assign(url); return;
       }
       snapshotRevision++;render(snapshot); error('');
+      if(pathway)root.dispatchEvent(new CustomEvent('research:pathway-expanded',{detail:pathway}));
       if (action === 'research_continue' || (action==='research_living'&&form.elements.action.value==='research_lock_evidence') || form.hasAttribute('data-map-focus')) { halted = false; advance(); }
       return snapshot;
     } catch (failure) {
@@ -665,6 +737,11 @@ document.addEventListener('submit', event => {
       link.setAttribute('aria-current', 'page');
     }));
     setInterval(poll, 1500);
+    if(root.hasAttribute('data-research-pin-refresh')){
+      setInterval(checkPin,15000);
+      document.addEventListener('visibilitychange',checkPin);
+      window.addEventListener('focus',checkPin);
+    }
     poll(true);
   }
 })();

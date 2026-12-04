@@ -1424,6 +1424,27 @@ The Chromium regression opens a stopped map at its root, resumes from the
 last saved idea and checks that the run, URL, and saved nodes are retained.
 It also covers resuming a run stopped before its first provider request.
 
+Typed concept chat updates up to three short points alongside its normal reply
+in the same model request. The reader shows who raised each point and links to
+the saved exchange. Researchers can edit or remove points. Manual pathway
+expansion offers to use the selected idea's summary as bounded guidance within
+the project brief. Chat transcripts and summaries from other ideas stay out
+of that request. Voice and automatic growth keep their existing inputs.
+An older conversation gets a summary after its next completed typed reply.
+
+The arrows beside Branches move through recently viewed ideas in the open map.
+Chat opens at the newest exchange, follows new replies when reading at the
+bottom, and retains the draft for each branch. An expired owner PIN session
+opens a sign-in dialog. Successful sign-in refreshes the page's verification
+token and polls saved progress in place. The application does not replay a
+rejected chat or expansion request.
+
+Synthetic provider coverage checks attributed summary generation, edits and
+source links, branch isolation, opt-out, history navigation, and chat scrolling.
+The local installer fixture checks JSON PIN expiry and renewal against the
+normal PIN handler. The Chromium fixture checks wrong-PIN handling and preserves
+the mounted map, URL and draft through the dialog.
+
 
 ## Project Desk navigation and overview
 

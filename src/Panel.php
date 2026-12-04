@@ -114,6 +114,11 @@ final class Panel
             $_SESSION['authenticated'] = true;
             $_SESSION['expires'] = time() + 1800;
         }
+        if ($method==='GET' && ($_GET['pin_api']??'')==='1' && getenv('AICONTROL_PIN_REFRESH')==='1' && $config['access_mode']==='pin') {
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['signed_in'=>true,'csrf'=>$_SESSION['csrf']],JSON_THROW_ON_ERROR);
+            return;
+        }
         $error = '';
         // Public demo sessions are not owner authentication, even with a valid CSRF token.
         $postedAction=is_string($_POST['action']??null)?$_POST['action']:'';
@@ -369,7 +374,7 @@ final class Panel
                 try{ResearchHandover::serve($directory,(int)self::input('project_id'),self::input('format')?:'view','<input type="hidden" name="csrf" value="'.self::escape($_SESSION['csrf']).'">',self::entry());}
                 catch(Throwable $failure){http_response_code(422);header('Content-Type: application/json');echo '{"error":"Research handover could not be created. Choose a saved project and try again."}';Diagnostics::record('research.handover.failed',['project_id'=>(int)self::input('project_id')],$failure);}
                 return;
-            } elseif (in_array($action, ['research_index_ideas','research_pause_idea_index','research_path_note','research_concept_chat','research_focus_node','research_explore','research_expand_pathway','research_promote_layer','research_demote_layer','research_park','research_lock_evidence','research_settings','research_rank','research_start','research_continue','research_finish','research_repair','research_step','research_resume','research_stop','research_learn','research_export'], true)) {
+            } elseif (in_array($action, ['research_index_ideas','research_pause_idea_index','research_path_note','research_concept_chat','research_edit_chat_summary','research_focus_node','research_explore','research_expand_pathway','research_promote_layer','research_demote_layer','research_park','research_lock_evidence','research_settings','research_rank','research_start','research_continue','research_finish','research_repair','research_step','research_resume','research_stop','research_learn','research_export'], true)) {
                 if ($config['access_mode']==='testing' && in_array($action,['research_index_ideas','research_pause_idea_index'],true)) {
                     http_response_code(403);
                     header('Content-Type: application/json');
