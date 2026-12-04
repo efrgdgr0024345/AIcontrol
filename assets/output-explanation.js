@@ -7,12 +7,20 @@
  const side=document.querySelector('[data-map-inspector]'),expand=document.querySelector('[data-branch-expand]');if(!side||!expand)return;
  const button=make('button','Explain','btn btn-outline-primary');button.type='button';button.dataset.explainOutput='';button.title='Rewrite this output using ASD-STE100 writing principles';expand.before(button);
  const area=make('section',undefined,'output-explanation');area.dataset.outputExplanation='';area.setAttribute('aria-label','C · Simplified rewrite');
- const box=make('div',undefined,'output-explanation-box');box.hidden=true;box.dataset.outputExplanationBox='';box.append(make('h4','C · Simplified rewrite'),make('p','ASD-STE100 writing principles · AI-generated; formal compliance is not certified. Original output B stays unchanged.','output-explanation-note'));
+ const heading=make('h4','C · Simplified rewrite');heading.tabIndex=-1;
+ const box=make('div',undefined,'output-explanation-box');box.hidden=true;box.dataset.outputExplanationBox='';box.append(heading,make('p','ASD-STE100 writing principles · AI-generated; formal compliance is not certified. Original output B stays unchanged.','output-explanation-note'));
  const status=make('p','','output-explanation-status');status.setAttribute('role','status');status.dataset.outputExplanationStatus='';const text=make('div','','output-explanation-text');text.tabIndex=0;text.dataset.outputExplanationText='';text.setAttribute('aria-label','Simplified explanation text');const retry=make('button','Retry (another paid request)','btn btn-sm btn-outline-secondary');retry.type='button';retry.dataset.retryOutputExplanation='';retry.hidden=true;box.append(status,text,retry);area.append(box);side.querySelector('[data-map-inspector-content]').after(area);
  button.addEventListener('click',()=>{const source=identify();if(source)run(source,false);});retry.addEventListener('click',()=>{const source=identify();if(source)run(source,true);});
- function draw(){queued=false;const source=identify();current=source?{...source,area}:null;button.hidden=!source;paint();}
+ function draw(){queued=false;current=identify();button.hidden=!current;paint();}
  function paint(){const state=current?cache.get(current.key):null;box.hidden=!state;button.disabled=state?.status==='pending';button.textContent=state?.status==='pending'?'Explaining…':'Explain';retry.hidden=!state?.retry;if(!state)return;text.textContent=state.text||'';status.textContent=state.status==='pending'?'Streaming rewrite · unfinished until saved.':state.status==='ready'?(state.cached?'Saved rewrite.':'Rewrite saved.'):(state.error||'Unfinished rewrite. No automatic retry was made.');}
- async function run(source,retry){const old=cache.get(source.key);if(old?.status==='ready'||old?.status==='pending'){paint();area.scrollIntoView({block:'nearest',behavior:'auto'});return;}if(old?.retry&&!retry){paint();return;}const state={status:'pending',text:'',retry:false};cache.set(source.key,state);paint();area.scrollIntoView({block:'nearest',behavior:'auto'});
+ async function run(source,retry){
+  current=source;
+  const old=cache.get(source.key),reuse=old?.status==='ready'||old?.status==='pending'||old?.retry&&!retry;
+  const state=reuse?old:{status:'pending',text:'',retry:false};
+  if(!reuse)cache.set(source.key,state);
+  paint();
+  side.closest('[data-mindmap]')?.dispatchEvent(new CustomEvent('research:reveal-reader',{detail:{target:box,focus:heading}}));
+  if(reuse)return;
   const form=new FormData();for(const [key,value]of Object.entries({action:'research_explain_output',csrf:document.querySelector('input[name=csrf]')?.value||'',project_id:project,node_id:source.node,retry:retry?'1':'0'}))form.set(key,value);
   let complete=false;
   try{

@@ -1461,6 +1461,13 @@ body.research-map-open { overflow:hidden; }
 .map-conversation-turn p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; }
 .map-concept-conversation label { display:block; margin-bottom:7px; }
 .map-concept-conversation form { border:0; padding-top:6px; }
+.map-chat-composer { display:flex; align-items:stretch; flex-wrap:wrap; gap:6px; }
+.mindmap .map-chat-composer .btn { margin:0; min-height:40px; }
+.mindmap .map-chat-composer .map-chat-mic { display:inline-grid; place-items:center; padding:0; width:40px; }
+.map-chat-mic svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+.mindmap .map-chat-composer .map-chat-mic[aria-pressed=true] { color:#192238; background:var(--map-highlight); border-color:var(--map-highlight); }
+.map-dictation-status { margin:.5rem 0; }
+.map-dictation-status:empty { margin:0; }
 .map-use-chat-summary { display:flex; align-items:center; gap:6px; min-height:38px; font-size:.8rem; }
 .mindmap .map-chat-summary { border-block:1px solid var(--map-line); margin-block:12px; padding:4px 0; font-size:.85rem; }
 .map-chat-summary summary { color:var(--map-copy); padding:9px 0; cursor:pointer; }

@@ -1711,6 +1711,7 @@ window.AIcontrolResearchVoice = (() => {
         notice('Voice chat needs a browser with microphone access on HTTPS.');
         return;
       }
+      root.dispatchEvent(new Event('research:voice-chat-start'));
       const concepts = snapshot.nodes.filter(node=>conceptTypes.includes(node.type));
       const session = {abort:new AbortController(), pending:new Map(),
         seen:new Set(concepts.map(node=>String(node.id)))};
@@ -1771,6 +1772,7 @@ window.AIcontrolResearchVoice = (() => {
     }
 
     button.addEventListener('click', () => active ? stop('Voice chat ended.') : start());
+    root.addEventListener('research:dictation-start', () => stop());
     window.addEventListener('pagehide', () => stop());
     root.addEventListener('research:snapshot', ({detail}) => {
       if (!active) return;
@@ -1995,7 +1997,7 @@ window.AIcontrolResearchVoice = (() => {
   let underlay=[],previousFocus=null,manualViewport=false;
   function showView(next) {
     const wasOpen=document.body.classList.contains('research-map-open');
-    view=next;map.hidden=view!=='map';if(view!=='map'){voice?.stop?.();root.dispatchEvent(new Event('research:auto-grow-cancel'));clearFlight();camera.cancel();clearTimeout(growthTimer);}root.querySelector('[data-investigate-list]').hidden=view!=='list';
+    view=next;map.hidden=view!=='map';if(view!=='map'){map.dispatchEvent(new Event('research:reader-hidden'));voice?.stop?.();root.dispatchEvent(new Event('research:auto-grow-cancel'));clearFlight();camera.cancel();clearTimeout(growthTimer);}root.querySelector('[data-investigate-list]').hidden=view!=='list';
     root.querySelectorAll('[data-investigate-view]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.investigateView===view)));
     if(view==='map'){
       controls(false);details(false);previousFocus=document.activeElement;document.body.append(map);document.body.classList.add('research-map-open');
@@ -2083,7 +2085,7 @@ window.AIcontrolResearchVoice = (() => {
     form.elements.use_chat_summary.value=String(nodeId)===selected&&summary?.checked?'1':'0';
     form.requestSubmit();
   }
-  function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
+  function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(!open)map.dispatchEvent(new Event('research:reader-hidden'));if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
   header.addEventListener('click',event=>{
     const action=event.target.closest('[data-map-screen-action]')?.dataset.mapScreenAction;if(!action)return;
     if(action==='handover'){document.querySelector('[data-research-handover]')?.requestSubmit();return;}
@@ -2690,6 +2692,14 @@ window.AIcontrolResearchVoice = (() => {
   }
   map.addEventListener('research:inspect-concept',event=>inspect(event.detail.nodeId));
   map.addEventListener('research:close-concept',()=>details(false));
+  map.addEventListener('research:reveal-reader',({detail:{target,focus}})=>{
+    if(side.hidden||map.hidden||!side.contains(target))return;
+    focus?.focus({preventScroll:true});
+    const inset=parseFloat(getComputedStyle(side).scrollPaddingTop)||0;
+    const reader=side.getBoundingClientRect(),section=target.getBoundingClientRect(),top=reader.top+inset;
+    const visibleIntro=Math.min(section.height,reader.height-inset,160);
+    if(section.top<top||section.top+visibleIntro>reader.bottom)side.scrollTop+=section.top-top;
+  });
   map.addEventListener('click',async event=>{
     const command=event.target.closest('[data-map-command]');
     if(command){
@@ -2818,15 +2828,85 @@ window.AIcontrolResearchVoice = (() => {
  const form=make('form');form.method='post';form.action=root.dataset.entry||location.pathname;form.dataset.researchAction='research_concept_chat';
  for(const [name,value]of Object.entries({action:'research_concept_chat',csrf:root.querySelector('input[name=csrf]')?.value||'',run_id:root.dataset.runId||'',node_id:''})){const input=make('input');input.type='hidden';input.name=name;input.value=value;form.append(input);}
  const label=make('label','Your question');label.htmlFor='map-concept-question';const question=make('textarea',undefined,'form-control');question.id=label.htmlFor;question.name='question';question.rows=3;question.maxLength=2000;question.required=true;question.placeholder='What does this idea mean for the project?';
- const send=make('button','Ask about this concept','btn btn-primary');send.type='submit';send.disabled=true;const help=make('p','','map-conversation-note');help.setAttribute('role','status');form.append(label,question,send,help);conversation.append(thread,form);side.insertBefore(conversation,advanced);
+ const send=make('button','Ask about this concept','btn btn-primary');send.type='submit';send.disabled=true;
+ const composer=make('div',undefined,'map-chat-composer');composer.append(send);
+ const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+ const mic=make('button',undefined,'btn btn-outline-secondary map-chat-mic');mic.type='button';
+ mic.setAttribute('aria-label','Dictate question');mic.setAttribute('aria-pressed','false');mic.title='Dictate question';
+ const micIcon=document.createElementNS(icon.namespaceURI,'svg');micIcon.setAttribute('viewBox','0 0 24 24');micIcon.setAttribute('aria-hidden','true');
+ const micPath=document.createElementNS(icon.namespaceURI,'path');micPath.setAttribute('d','M12 15a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v7a3 3 0 0 0 3 3Zm7-3a7 7 0 0 1-14 0m7 7v3m-3 0h6');micIcon.append(micPath);mic.append(micIcon);
+ mic.hidden=!window.isSecureContext||typeof Recognition!=='function';composer.append(mic);
+ const speechStatus=make('p','','map-conversation-note map-dictation-status');speechStatus.setAttribute('role','status');
+ const help=make('p','','map-conversation-note');help.setAttribute('role','status');
+ form.append(label,question,composer,speechStatus,help);conversation.append(thread,form);side.insertBefore(conversation,advanced);
+ let dictation=null;
+ const encoder=new TextEncoder();
+ function finishDictation(session,message=''){
+  if(dictation!==session)return;
+  dictation=null;mic.title='Dictate question';mic.setAttribute('aria-pressed','false');
+  speechStatus.textContent=message;updateControls();
+ }
+ function cancelDictation(message=''){
+  const session=dictation;
+  finishDictation(session,message);
+  try{session?.recognition.abort();}catch{/* The browser may already have stopped capturing. */}
+ }
+ mic.addEventListener('click',()=>{
+  if(dictation){
+   if(!dictation.stopping){
+    const session=dictation;session.stopping=true;speechStatus.textContent='Finishing dictation…';
+    try{session.recognition.stop();}catch{finishDictation(session,'Dictation stopped.');}
+   }
+   return;
+  }
+  const errors={
+   'not-allowed':'Allow microphone access in your browser or type your question.',
+   'service-not-allowed':'Browser dictation is unavailable. You can type your question.',
+   'audio-capture':'The browser could not find a microphone. You can type your question.',
+   'no-speech':'No speech was detected. Try again or type your question.',
+  };
+  try{
+   const recognition=new Recognition();
+   const session={recognition,stopping:false,wroteText:false};
+   dictation=session;mic.title='Stop dictation';mic.setAttribute('aria-pressed','true');
+   speechStatus.textContent='Starting dictation…';updateControls();
+   recognition.lang=navigator.language||document.documentElement.lang;
+   recognition.continuous=true;
+   recognition.onstart=()=>{if(dictation===session&&!session.stopping)speechStatus.textContent='Listening… Click the microphone again to stop.';};
+   recognition.onresult=event=>{
+    if(dictation!==session)return;
+    let text='';
+    for(let i=event.resultIndex;i<event.results.length;i++){
+     const result=event.results[i];
+     if(result.isFinal)text+=' '+result[0].transcript.trim();
+    }
+    if(!text.trim())return;
+    const addition=question.value&&!/\s$/.test(question.value)?' '+text.trim():text.trim();
+    const available=Math.max(0,question.maxLength-encoder.encode(question.value).length);
+    const {read}=encoder.encodeInto(addition,new Uint8Array(available));
+    if(addition.slice(0,read).trim()){
+     question.value+=addition.slice(0,read);session.wroteText=true;
+     question.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    if(read<addition.length)cancelDictation('Question limit reached. Review your draft before sending.');
+   };
+   recognition.onerror=event=>finishDictation(session,errors[event.error]||'Dictation stopped. Try again or type your question.');
+   recognition.onend=()=>finishDictation(session,session.wroteText?'Dictation added to your draft.':session.stopping?'Dictation stopped.':'No speech was detected. Try again or type your question.');
+   root.dispatchEvent(new Event('research:dictation-start'));
+   recognition.start();
+  }catch{finishDictation(dictation,'Browser dictation could not start. You can type your question.');}
+ });
  const summary=make('details',undefined,'map-chat-summary');summary.hidden=true;
  summary.append(make('summary','What we learned in chat'));side.insertBefore(summary,conversation);
  const summaryBody=make('div');summary.append(summaryBody);
  function close(){map.dispatchEvent(new Event('research:close-concept'));(lastTrigger?.isConnected?lastTrigger:(list.querySelector(`[data-branch-id="${selected}"]`)||search))?.focus({preventScroll:true});}
  back.addEventListener('click',close);side.querySelector('.map-inspector-close')?.addEventListener('click',()=>list.querySelector(`[data-branch-id="${selected}"]`)?.focus({preventScroll:true}));
  function scrollToLatest(){thread.scrollTop=thread.scrollHeight;}
- function setChatOpen(open){conversation.hidden=!open;chat.setAttribute('aria-expanded',String(open));if(open){renderThread();scrollToLatest();}}
- chat.addEventListener('click',()=>{setChatOpen(conversation.hidden);if(!conversation.hidden){question.focus({preventScroll:true});form.scrollIntoView({block:'nearest'});}});
+ function setChatOpen(open){conversation.hidden=!open;chat.setAttribute('aria-expanded',String(open));if(open){renderThread();scrollToLatest();}else cancelDictation();}
+ chat.addEventListener('click',()=>{
+  setChatOpen(conversation.hidden);
+  if(!conversation.hidden)map.dispatchEvent(new CustomEvent('research:reveal-reader',{detail:{target:form,focus:question}}));
+ });
  function select(id,trigger,focusTitle=true){
   lastTrigger=trigger;map.dispatchEvent(new CustomEvent('research:inspect-concept',{detail:{nodeId:id}}));const title=content.querySelector('h3');
   if(focusTitle&&title){title.tabIndex=-1;title.focus({preventScroll:true});}
@@ -2938,18 +3018,25 @@ window.AIcontrolResearchVoice = (() => {
   const capacity=root.dataset.connected!=='0'&&snapshot.budget?.remaining!==0;
   chat.disabled=!valid;form.elements.node_id.value=valid?selected:'';form.elements.run_id.value=snapshot.run.id;
   const phaseBlocked=['pending','running'].includes(snapshot.run.status)&&!['exploring','verification_review'].includes(snapshot.run.phase);
-  send.disabled=!valid||busy||!capacity||!verified||phaseBlocked;
+  mic.disabled=!valid;
+  send.disabled=!valid||busy||!capacity||!verified||phaseBlocked||!!dictation;
   help.textContent=!valid?'Select a concept first.':!verified?'Reconnect before asking another question.':!capacity?'Check the provider connection and remaining request budget.':busy||phaseBlocked?'Wait for the current research request.':'Uses one model request within the project budget. No web search; no automatic retry.';
  }
  search.addEventListener('input',renderList);question.addEventListener('input',()=>drafts.set(selected,question.value));form.addEventListener('submit',()=>{pendingDraft={id:selected,text:question.value.trim(),lastTurn:Number(chatNotes().at(-1)?.id||0)};scrollToLatest();});
  map.addEventListener('research:concept-selected',event=>{
   const id=String(event.detail.nodeId);
   if(id!==selected){
+   cancelDictation();
    if(selected)drafts.set(selected,question.value);
    selected=id;question.value=drafts.get(id)||'';threadStamp='';summary.open=false;
   }
   queueMicrotask(()=>{renderList();renderThread();renderSummary();updateControls();});
  });
+ map.addEventListener('research:reader-hidden',()=>cancelDictation());
+ root.addEventListener('research:pin-locked',()=>cancelDictation());
+ root.addEventListener('research:voice-chat-start',()=>cancelDictation());
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelDictation();});
+ window.addEventListener('pagehide',()=>cancelDictation());
  root.addEventListener('research:snapshot',event=>{snapshot=event.detail;verified=true;renderList();renderThread();renderSummary();updateControls();});
  root.addEventListener('research:pathway-expanded',event=>{if(event.detail===selected&&!useSummary.hidden)includeSummary.checked=true;});
  root.addEventListener('research:controls',updateControls);root.addEventListener('research:error',event=>{const message=String(event.detail||'');problem.textContent=message;problem.hidden=!message;if(message)verified=false;updateControls();});root.addEventListener('research:contact',()=>{verified=true;updateControls();});
@@ -3037,12 +3124,20 @@ window.AIcontrolResearchVoice = (() => {
  const side=document.querySelector('[data-map-inspector]'),expand=document.querySelector('[data-branch-expand]');if(!side||!expand)return;
  const button=make('button','Explain','btn btn-outline-primary');button.type='button';button.dataset.explainOutput='';button.title='Rewrite this output using ASD-STE100 writing principles';expand.before(button);
  const area=make('section',undefined,'output-explanation');area.dataset.outputExplanation='';area.setAttribute('aria-label','C · Simplified rewrite');
- const box=make('div',undefined,'output-explanation-box');box.hidden=true;box.dataset.outputExplanationBox='';box.append(make('h4','C · Simplified rewrite'),make('p','ASD-STE100 writing principles · AI-generated; formal compliance is not certified. Original output B stays unchanged.','output-explanation-note'));
+ const heading=make('h4','C · Simplified rewrite');heading.tabIndex=-1;
+ const box=make('div',undefined,'output-explanation-box');box.hidden=true;box.dataset.outputExplanationBox='';box.append(heading,make('p','ASD-STE100 writing principles · AI-generated; formal compliance is not certified. Original output B stays unchanged.','output-explanation-note'));
  const status=make('p','','output-explanation-status');status.setAttribute('role','status');status.dataset.outputExplanationStatus='';const text=make('div','','output-explanation-text');text.tabIndex=0;text.dataset.outputExplanationText='';text.setAttribute('aria-label','Simplified explanation text');const retry=make('button','Retry (another paid request)','btn btn-sm btn-outline-secondary');retry.type='button';retry.dataset.retryOutputExplanation='';retry.hidden=true;box.append(status,text,retry);area.append(box);side.querySelector('[data-map-inspector-content]').after(area);
  button.addEventListener('click',()=>{const source=identify();if(source)run(source,false);});retry.addEventListener('click',()=>{const source=identify();if(source)run(source,true);});
- function draw(){queued=false;const source=identify();current=source?{...source,area}:null;button.hidden=!source;paint();}
+ function draw(){queued=false;current=identify();button.hidden=!current;paint();}
  function paint(){const state=current?cache.get(current.key):null;box.hidden=!state;button.disabled=state?.status==='pending';button.textContent=state?.status==='pending'?'Explaining…':'Explain';retry.hidden=!state?.retry;if(!state)return;text.textContent=state.text||'';status.textContent=state.status==='pending'?'Streaming rewrite · unfinished until saved.':state.status==='ready'?(state.cached?'Saved rewrite.':'Rewrite saved.'):(state.error||'Unfinished rewrite. No automatic retry was made.');}
- async function run(source,retry){const old=cache.get(source.key);if(old?.status==='ready'||old?.status==='pending'){paint();area.scrollIntoView({block:'nearest',behavior:'auto'});return;}if(old?.retry&&!retry){paint();return;}const state={status:'pending',text:'',retry:false};cache.set(source.key,state);paint();area.scrollIntoView({block:'nearest',behavior:'auto'});
+ async function run(source,retry){
+  current=source;
+  const old=cache.get(source.key),reuse=old?.status==='ready'||old?.status==='pending'||old?.retry&&!retry;
+  const state=reuse?old:{status:'pending',text:'',retry:false};
+  if(!reuse)cache.set(source.key,state);
+  paint();
+  side.closest('[data-mindmap]')?.dispatchEvent(new CustomEvent('research:reveal-reader',{detail:{target:box,focus:heading}}));
+  if(reuse)return;
   const form=new FormData();for(const [key,value]of Object.entries({action:'research_explain_output',csrf:document.querySelector('input[name=csrf]')?.value||'',project_id:project,node_id:source.node,retry:retry?'1':'0'}))form.set(key,value);
   let complete=false;
   try{
@@ -4988,6 +5083,13 @@ body.research-map-open { overflow:hidden; }
 .map-conversation-turn p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; }
 .map-concept-conversation label { display:block; margin-bottom:7px; }
 .map-concept-conversation form { border:0; padding-top:6px; }
+.map-chat-composer { display:flex; align-items:stretch; flex-wrap:wrap; gap:6px; }
+.mindmap .map-chat-composer .btn { margin:0; min-height:40px; }
+.mindmap .map-chat-composer .map-chat-mic { display:inline-grid; place-items:center; padding:0; width:40px; }
+.map-chat-mic svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+.mindmap .map-chat-composer .map-chat-mic[aria-pressed=true] { color:#192238; background:var(--map-highlight); border-color:var(--map-highlight); }
+.map-dictation-status { margin:.5rem 0; }
+.map-dictation-status:empty { margin:0; }
 .map-use-chat-summary { display:flex; align-items:center; gap:6px; min-height:38px; font-size:.8rem; }
 .mindmap .map-chat-summary { border-block:1px solid var(--map-line); margin-block:12px; padding:4px 0; font-size:.85rem; }
 .map-chat-summary summary { color:var(--map-copy); padding:9px 0; cursor:pointer; }

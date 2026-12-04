@@ -197,6 +197,7 @@ window.AIcontrolResearchVoice = (() => {
         notice('Voice chat needs a browser with microphone access on HTTPS.');
         return;
       }
+      root.dispatchEvent(new Event('research:voice-chat-start'));
       const concepts = snapshot.nodes.filter(node=>conceptTypes.includes(node.type));
       const session = {abort:new AbortController(), pending:new Map(),
         seen:new Set(concepts.map(node=>String(node.id)))};
@@ -257,6 +258,7 @@ window.AIcontrolResearchVoice = (() => {
     }
 
     button.addEventListener('click', () => active ? stop('Voice chat ended.') : start());
+    root.addEventListener('research:dictation-start', () => stop());
     window.addEventListener('pagehide', () => stop());
     root.addEventListener('research:snapshot', ({detail}) => {
       if (!active) return;

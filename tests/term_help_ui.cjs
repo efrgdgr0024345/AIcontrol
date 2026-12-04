@@ -49,12 +49,22 @@ const {spawn,spawnSync}=require('child_process');
   await page.setViewportSize({width:390,height:844});await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});await mapTerm.click();await popup.getByText(/repair with and without/).waitFor();await page.waitForTimeout(350);await popup.waitFor({state:'visible'});
   const moved=await page.locator('[data-map-inspector]').evaluate(el=>{const before=el.scrollTop;el.scrollTop=before+6;return el.scrollTop!==before;});assert(moved,'Long mobile fixture did not exercise reader scrolling');await page.waitForTimeout(200);await popup.waitFor({state:'visible'});
   const bounds=await popup.boundingBox();assert(bounds.x>=0&&bounds.y>=0&&bounds.x+bounds.width<=390&&bounds.y+bounds.height<=844,'Mobile popup outside screen');assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await audit();await page.screenshot({path:path.join(root,'test-artifacts','ui-term-help-mobile.png')});assert.equal(calls(),3);
+  await popup.getByRole('button',{name:'Close term explanation'}).click();
+  const before=await page.evaluate(()=>window.scrollY);
+  await explain.click();
+  const rewriteHeading=page.getByRole('heading',{name:'C · Simplified rewrite',exact:true});
+  assert(await rewriteHeading.evaluate(heading=>{
+    const reader=heading.closest('[data-map-inspector]'),bar=reader.querySelector('.map-reader-bar').getBoundingClientRect(),bounds=heading.getBoundingClientRect();
+    return reader.scrollTop>0&&document.activeElement===heading&&bounds.top>=bar.bottom-1&&bounds.bottom<=reader.getBoundingClientRect().bottom;
+  }),'Mobile Explain did not reveal and focus the saved rewrite inside its reader');
+  assert.equal(await page.evaluate(()=>window.scrollY),before,'Mobile Explain scrolled the page instead of the reader');
+  assert.equal(calls(),3,'Scrolling to the saved rewrite made another provider request');
   // Public-testing sessions have neither a highlight config nor a paid endpoint.
   const demoPort=await freePort();demo=spawn(php,['-S',`127.0.0.1:${demoPort}`,'tests/fixtures/term_help_router.php'],{cwd:root,env:{...env,AICONTROL_PIN_VERIFIED:'',AICONTROL_PUBLIC_TESTING:'1'},stdio:'ignore'});
   await ready(demoPort);
   const demoPage=await context.newPage();await demoPage.goto(`http://127.0.0.1:${demoPort}/loader.php?view=research&project=1`);assert.equal(await demoPage.locator('[data-term-help-config]').count(),0);
   const demoCsrf=await demoPage.locator('input[name=csrf]').first().inputValue();response=await demoPage.request.post(`http://127.0.0.1:${demoPort}/loader.php`,{form:{...form,csrf:demoCsrf}});assert.equal(response.status(),403);assert.equal(calls(),3);
-  assert.deepEqual(errors,[]);console.log('PASS: local phrase detection; zero calls on discovery/hover/focus/scroll; one click, saved/reload reuse; keyboard, safe text, map reader, auth/CSRF/project/demo boundaries, desktop/mobile/dark axe (synthetic provider)');
+  assert.deepEqual(errors,[]);console.log('PASS: local phrase detection; zero calls on discovery/hover/focus/scroll; saved/reload reuse; keyboard, safe text, mobile Explain scrolling, auth/CSRF/project/demo boundaries, desktop/mobile/dark axe (synthetic provider)');
  }finally{
   if(browser)await browser.close();for(const child of [server,demo].filter(Boolean)){child.kill();await new Promise(resolve=>child.exitCode!==null?resolve():child.once('exit',resolve));}fs.rmSync(tmp,{recursive:true,force:true});
  }

@@ -9,6 +9,15 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
  const server=spawn(php,['-S',`127.0.0.1:${port}`,'tests/fixtures/exploration_router.php'],{cwd:root,env,stdio:'ignore'});let browser;
  try{
   browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH||['/usr/bin/google-chrome','/usr/bin/chromium'].find(fs.existsSync),args:['--no-sandbox']});const context=await browser.newContext({viewport:{width:1440,height:1000},reducedMotion:'reduce'}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.addInitScript(()=>{
+    window.SpeechRecognition=undefined;
+    window.webkitSpeechRecognition=class {
+      start(){window.currentDictation=this;this.onstart?.();}
+      stop(){this.stopping=true;}
+      abort(){this.aborted=true;this.onend?.();}
+      transcript(text,isFinal=true){this.onresult?.({resultIndex:0,results:[{0:{transcript:text},isFinal}]});}
+    };
+  });
   await page.goto(url+'?view=research&project=1');await page.getByRole('button',{name:'Start research',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('[data-investigation]')?.dataset.phase==='exploring');
   const list=page.locator('[data-branch-list]'),rows=list.locator('[data-branch-id]');await rows.first().waitFor();if(await rows.count()!==2)throw Error('Concept branches missing');
@@ -36,7 +45,35 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   point=await emptyMapPoint();await page.mouse.click(point.x,point.y);await page.locator('[data-map-inspector]').waitFor({state:'hidden'});
   await page.getByRole('button',{name:'Map controls',exact:true}).click();point=await emptyMapPoint();await page.mouse.click(point.x,point.y);await page.locator('#map-controls-tray').waitFor({state:'hidden'});
   await page.locator(`[data-map-node="${a}"] .map-node-button`).click();await page.locator('[data-map-inspector]').waitFor({state:'visible'});
-  await page.locator('[data-concept-chat-toggle]').click();await page.getByLabel('Your question',{exact:true}).fill('FIRST-BRANCH-QUESTION: explain this idea simply.');
+  const composerQuestion=page.getByLabel('Your question',{exact:true});
+  const dictate=page.getByRole('button',{name:'Dictate question',exact:true});
+  const sendQuestion=page.getByRole('button',{name:'Ask about this concept',exact:true});
+  let chatRequests=0;page.on('request',request=>{if((request.postData()||'').includes('research_concept_chat'))chatRequests++;});
+  await page.setViewportSize({width:390,height:844});
+  const reader=page.locator('[data-map-inspector]');
+  await reader.evaluate(el=>el.scrollTop=0);
+  const initialPageScroll=await page.evaluate(()=>window.scrollY);
+  await page.locator('[data-concept-chat-toggle]').click();
+  if(!await composerQuestion.evaluate(input=>{
+    const reader=input.closest('[data-map-inspector]'),bar=reader.querySelector('.map-reader-bar').getBoundingClientRect(),bounds=input.getBoundingClientRect();
+    return reader.scrollTop>0&&document.activeElement===input&&bounds.top>=bar.bottom-1&&bounds.bottom<=reader.getBoundingClientRect().bottom+1;
+  })||await page.evaluate(()=>window.scrollY)!==initialPageScroll)throw Error('Opening Chat did not reveal and focus its composer inside the mobile reader');
+  await composerQuestion.fill('FIRST-BRANCH-QUESTION:');
+  await dictate.click();
+  await page.evaluate(()=>window.currentDictation.transcript('unfinished',false));
+  if(await composerQuestion.inputValue()!=='FIRST-BRANCH-QUESTION:'||!await sendQuestion.isDisabled())throw Error('Dictation applied interim text or allowed an early send');
+  await dictate.click();
+  await page.evaluate(()=>{
+    if(!window.currentDictation.stopping)throw Error('Microphone toggle did not stop recognition');
+    window.currentDictation.transcript('explain this idea simply.');
+    window.currentDictation.onend();
+  });
+  if(await composerQuestion.inputValue()!=='FIRST-BRANCH-QUESTION: explain this idea simply.'||chatRequests!==0||await dictate.getAttribute('aria-pressed')!=='false')throw Error('Dictation lost typed text or sent a question');
+  await dictate.click();
+  await page.evaluate(()=>window.currentDictation.onerror({error:'not-allowed'}));
+  await page.getByText(/Allow microphone access in your browser/).waitFor();
+  if(await composerQuestion.inputValue()!=='FIRST-BRANCH-QUESTION: explain this idea simply.')throw Error('Denied microphone permission lost the draft');
+  await page.setViewportSize({width:1440,height:1000});
   await page.getByRole('button',{name:'Ask about this concept',exact:true}).click();await page.locator('.map-conversation-turn').getByText(/Synthetic concept reply/).waitFor();
   const thread=page.locator('.map-conversation-thread');
   await thread.evaluate(node=>node.style.maxHeight='60px');
@@ -56,7 +93,12 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   const edited=await editResponse;if(!edited.ok())throw Error('Summary edit was rejected: '+(await edited.text()));
   await page.locator('.map-chat-summary li').filter({hasText:'Compare fuel costs on the same rural route.'}).waitFor();
   if(!await page.getByLabel('Use chat summary').isChecked())throw Error('Expansion did not offer to include the saved summary');
-  await page.locator('[data-branch-back]').click();await rows.nth(1).click();if((await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION'))throw Error('Thread leaked across concepts');
+  await dictate.click();await page.locator('[data-branch-back]').click();await rows.nth(1).click();
+  await page.evaluate(()=>{
+    if(!window.currentDictation.aborted)throw Error('Closing the reader left dictation active');
+    window.currentDictation.transcript('LATE DICTATION');
+  });
+  if((await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION')||await composerQuestion.inputValue())throw Error('Thread or late dictation leaked across concepts');
   await page.getByLabel('Your question',{exact:true}).fill('Draft for second concept');await page.locator('[data-branch-back]').click();await rows.nth(0).click();if(!(await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION'))throw Error('Saved thread lost');
   const previousIdea=page.getByRole('button',{name:'Previous idea',exact:true});
   const nextIdea=page.getByRole('button',{name:'Next idea',exact:true});
@@ -255,6 +297,6 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   if(!await page.getByRole('dialog',{name:'Full screen research map'}).isVisible()||await page.locator('#map-star-help').isVisible())
     throw Error('Escape closed the map instead of its guide');
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Branch view overflows mobile');if(errors.length)throw Error(errors.join('\n'));
-  console.log('PASS: branch navigation, editable chat summary with linked exchanges, chat scrolling, in-place PIN renewal, growth, grouping, and desktop/mobile axe (synthetic provider and browser PIN fixture)');
+  console.log('PASS: branch navigation, chat summary, mobile composer scrolling, dictation draft and microphone cleanup, in-place PIN renewal, growth, grouping, and desktop/mobile axe (synthetic provider and browser fixtures)');
  }finally{if(browser)await browser.close();server.kill();await new Promise(r=>server.exitCode!==null?r():server.once('exit',r));fs.rmSync(tmp,{recursive:true,force:true});}
 })().catch(e=>{console.error(e.stack||e.message);process.exitCode=1;});

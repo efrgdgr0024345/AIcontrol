@@ -198,7 +198,7 @@
   let underlay=[],previousFocus=null,manualViewport=false;
   function showView(next) {
     const wasOpen=document.body.classList.contains('research-map-open');
-    view=next;map.hidden=view!=='map';if(view!=='map'){voice?.stop?.();root.dispatchEvent(new Event('research:auto-grow-cancel'));clearFlight();camera.cancel();clearTimeout(growthTimer);}root.querySelector('[data-investigate-list]').hidden=view!=='list';
+    view=next;map.hidden=view!=='map';if(view!=='map'){map.dispatchEvent(new Event('research:reader-hidden'));voice?.stop?.();root.dispatchEvent(new Event('research:auto-grow-cancel'));clearFlight();camera.cancel();clearTimeout(growthTimer);}root.querySelector('[data-investigate-list]').hidden=view!=='list';
     root.querySelectorAll('[data-investigate-view]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.investigateView===view)));
     if(view==='map'){
       controls(false);details(false);previousFocus=document.activeElement;document.body.append(map);document.body.classList.add('research-map-open');
@@ -286,7 +286,7 @@
     form.elements.use_chat_summary.value=String(nodeId)===selected&&summary?.checked?'1':'0';
     form.requestSubmit();
   }
-  function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
+  function details(open){map.dataset.readerOpen=String(open);if(open)controls(false);side.hidden=!open;if(!open)map.dispatchEvent(new Event('research:reader-hidden'));if(open&&!side.contains(document.activeElement))closeSide.focus({preventScroll:true});map.classList.toggle('map-details-open',open);actions.querySelector('[data-map-screen-action=details]').setAttribute('aria-expanded',String(open));if(snapshot&&!map.hidden){geometry();renderCamera(camera.getState());}}
   header.addEventListener('click',event=>{
     const action=event.target.closest('[data-map-screen-action]')?.dataset.mapScreenAction;if(!action)return;
     if(action==='handover'){document.querySelector('[data-research-handover]')?.requestSubmit();return;}
@@ -893,6 +893,14 @@
   }
   map.addEventListener('research:inspect-concept',event=>inspect(event.detail.nodeId));
   map.addEventListener('research:close-concept',()=>details(false));
+  map.addEventListener('research:reveal-reader',({detail:{target,focus}})=>{
+    if(side.hidden||map.hidden||!side.contains(target))return;
+    focus?.focus({preventScroll:true});
+    const inset=parseFloat(getComputedStyle(side).scrollPaddingTop)||0;
+    const reader=side.getBoundingClientRect(),section=target.getBoundingClientRect(),top=reader.top+inset;
+    const visibleIntro=Math.min(section.height,reader.height-inset,160);
+    if(section.top<top||section.top+visibleIntro>reader.bottom)side.scrollTop+=section.top-top;
+  });
   map.addEventListener('click',async event=>{
     const command=event.target.closest('[data-map-command]');
     if(command){
