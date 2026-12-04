@@ -2785,8 +2785,7 @@ window.AIcontrolResearchVoice = (() => {
  const make=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
  const side=map.querySelector('[data-map-inspector]'),content=side.querySelector('[data-map-inspector-content]');
  let snapshot=null,selected='',verified=true,listStamp='',lastQuery='',threadStamp='',lastTrigger=null,pendingDraft=null;
- let summaryStamp='',historyIndex=-1,traversing=false;
- const history=[];
+ let summaryStamp='';
  const drafts=new Map();
  const browser=make('aside',undefined,'map-branch-browser');browser.setAttribute('aria-label','Branches');browser.dataset.branchBrowser='1';
  const heading=make('div',undefined,'map-branch-heading');heading.append(make('h2','Branches'));const count=make('span');count.setAttribute('role','status');heading.append(count);
@@ -2796,12 +2795,17 @@ window.AIcontrolResearchVoice = (() => {
  const readerBar=make('div',undefined,'map-reader-bar');
  const back=make('button','Branches','btn');back.type='button';back.dataset.branchBack='1';
  const readerNav=make('div',undefined,'map-reader-nav');
- const historyButton=(text,label,offset)=>{
+ const ideaButton=(text,label,direction)=>{
   const button=make('button',text,'btn map-reader-arrow');button.type='button';button.setAttribute('aria-label',label);button.title=label;button.disabled=true;
-  button.addEventListener('click',()=>{traversing=true;historyIndex+=offset;try{select(history[historyIndex],null,false);}finally{traversing=false;}});
+  button.addEventListener('click',()=>{
+   const target=neighboringIdeas()[direction];
+   if(!target)return;
+   select(target.dataset.branchId,target,false);
+   target.scrollIntoView({block:'nearest'});
+  });
   return button;
  };
- const previous=historyButton('←','Previous branch',-1),next=historyButton('→','Next branch',1);
+ const previous=ideaButton('←','Previous idea','previous'),next=ideaButton('→','Next idea','next');
  readerNav.append(back,previous,next);
  const closeButton=side.querySelector('.map-inspector-close');
  readerBar.append(readerNav,closeButton);side.prepend(readerBar);
@@ -2834,6 +2838,12 @@ window.AIcontrolResearchVoice = (() => {
  function select(id,trigger,focusTitle=true){
   lastTrigger=trigger;map.dispatchEvent(new CustomEvent('research:inspect-concept',{detail:{nodeId:id}}));const title=content.querySelector('h3');
   if(focusTitle&&title){title.tabIndex=-1;title.focus({preventScroll:true});}
+ }
+ function neighboringIdeas(){
+  const ideas=[...list.querySelectorAll('[data-branch-id]')];
+  const index=ideas.findIndex(button=>button.dataset.branchId===selected);
+  if(index===-1)return {};
+  return {previous:ideas[index-1],next:ideas[index+1]};
  }
  function renderList(){
   if(!snapshot)return;const all=snapshot.nodes.filter(n=>types.has(n.type));const query=search.value.trim().toLocaleLowerCase();
@@ -2888,6 +2898,8 @@ window.AIcontrolResearchVoice = (() => {
    if(focused)list.querySelector(`[data-branch-id="${focused}"]`)?.focus({preventScroll:true});
   }
   for(const button of list.querySelectorAll('[data-branch-id]'))button.setAttribute('aria-current',button.dataset.branchId===selected?'true':'false');
+  const neighbors=neighboringIdeas();
+  previous.disabled=!neighbors.previous;next.disabled=!neighbors.next;
   count.textContent=query?`${filtered.length} of ${all.length}`:`${all.length} ${all.length===1?'idea':'ideas'}`;count.title=query?'Matching ideas; parent branches are shown for context.':'Saved ideas';empty.hidden=filtered.length>0;empty.textContent=query?'No matching branches. Try another word.':'Research ideas will appear here.';
  }
  function chatNotes(){
@@ -2943,11 +2955,7 @@ window.AIcontrolResearchVoice = (() => {
   if(id!==selected){
    if(selected)drafts.set(selected,question.value);
    selected=id;question.value=drafts.get(id)||'';threadStamp='';summary.open=false;
-   if(!traversing&&snapshot?.nodes.some(node=>String(node.id)===id&&types.has(node.type))&&history[historyIndex]!==id){
-    history.splice(historyIndex+1);history.push(id);historyIndex=history.length-1;
-   }
   }
-  previous.disabled=historyIndex<=0;next.disabled=historyIndex<0||historyIndex>=history.length-1;
   queueMicrotask(()=>{renderList();renderThread();renderSummary();updateControls();});
  });
  root.addEventListener('research:snapshot',event=>{snapshot=event.detail;verified=true;renderList();renderThread();renderSummary();updateControls();});

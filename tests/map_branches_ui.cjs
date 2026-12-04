@@ -58,10 +58,14 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   if(!await page.getByLabel('Use chat summary').isChecked())throw Error('Expansion did not offer to include the saved summary');
   await page.locator('[data-branch-back]').click();await rows.nth(1).click();if((await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION'))throw Error('Thread leaked across concepts');
   await page.getByLabel('Your question',{exact:true}).fill('Draft for second concept');await page.locator('[data-branch-back]').click();await rows.nth(0).click();if(!(await page.locator('.map-conversation-thread').innerText()).includes('FIRST-BRANCH-QUESTION'))throw Error('Saved thread lost');
-  await page.getByRole('button',{name:'Previous branch',exact:true}).click();
-  if(await page.getByLabel('Your question',{exact:true}).inputValue()!=='Draft for second concept'||await page.getByLabel('Use chat summary').isVisible())throw Error('Previous branch lost its draft or showed another branch’s summary');
-  await page.getByRole('button',{name:'Next branch',exact:true}).click();
-  if(!await page.getByLabel('Use chat summary').isVisible())throw Error('Next branch did not restore its chat summary');
+  const previousIdea=page.getByRole('button',{name:'Previous idea',exact:true});
+  const nextIdea=page.getByRole('button',{name:'Next idea',exact:true});
+  if(!await previousIdea.isDisabled())throw Error('Previous is available before the first idea');
+  await nextIdea.click();
+  if(await page.getByLabel('Your question',{exact:true}).inputValue()!=='Draft for second concept'||await page.getByLabel('Use chat summary').isVisible())throw Error('Next idea lost its draft or showed another branch’s summary');
+  if(!await nextIdea.isDisabled())throw Error('Next is available after the last idea');
+  await previousIdea.click();
+  if(!await page.getByLabel('Use chat summary').isVisible())throw Error('Previous idea did not restore its chat summary');
   await page.locator('[data-branch-back]').click();await rows.nth(1).click();if(await page.getByLabel('Your question',{exact:true}).inputValue()!=='Draft for second concept')throw Error('Switching lost draft');
   await page.locator('[data-branch-back]').click();await page.getByLabel('Search branches',{exact:true}).fill('no-such-concept');if(await rows.count())throw Error('Search did not filter');await page.getByLabel('Search branches',{exact:true}).fill('');
   await page.emulateMedia({reducedMotion:'no-preference'});
@@ -129,7 +133,14 @@ const {chromium}=require('playwright'),fs=require('fs'),os=require('os'),path=re
   await page.getByRole('button',{name:'Expand this pathway',exact:true}).click();await page.waitForFunction(()=>document.querySelectorAll('[data-branch-id]').length>3);
   if(!await childStar.count())throw Error('Selecting a hidden descendant did not open its ancestry');
   const grandchild=await list.locator(`[data-branch-id="${child}"]`).evaluate(button=>button.parentElement.querySelector(':scope > ul > li > button')?.dataset.branchId);if(!grandchild)throw Error('Second-level growth did not nest');
-  await list.locator(`[data-branch-id="${grandchild}"]`).click();
+  const expectSelected=async id=>{
+    if(await list.locator('[aria-current=true]').getAttribute('data-branch-id')!==id)throw Error('Arrow did not select the adjacent idea in branch order');
+  };
+  await list.locator(`[data-branch-id="${a}"]`).click();
+  await nextIdea.click();await expectSelected(child);
+  await nextIdea.click();await expectSelected(grandchild);
+  await nextIdea.click();await expectSelected(b);
+  await previousIdea.click();await expectSelected(grandchild);
   const trail=page.getByRole('navigation',{name:'Research pathway'});
   if(await trail.getByRole('listitem').count()!==4)throw Error('Pathway missed a saved ancestor');
   await page.getByText('This tests one specific mechanism in its parent.',{exact:true}).waitFor();

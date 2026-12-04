@@ -228,6 +228,8 @@ Research status is refreshed after renewal through the current page.
 Manual pathway expansion can use up to three attributed and editable points
 from typed chat on the selected idea. The chat model updates the points in
 the same request as its normal reply.
+The reader arrows follow the nested Branches list, continuing with the first
+idea of the next branch after the current branch's last descendant.
 
 Guided Systems defaults (2026-11-23): separate owner-chosen Systems passphrase,
 15-minute grants, five unlock admissions/ten minutes, Argon2id-wrapped master key
